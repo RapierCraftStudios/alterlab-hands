@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.1.0
+
+First public release.
+
+- Four MCP tools: `observe`, `act`, `save` and `run`. A saved task reruns without a model.
+- A separate Chrome profile for each account, used only on the sites you list.
+- Anything that changes data waits for your approval. The README lists what this does not catch.
+- Saved logins from Bitwarden, with the system keychain as a fallback. Hands stores no secret.
+- Payment limits per card, per day and per shop. Anything outside them asks.
+- Site manifests that say what Hands may do on a site.
+- Signed receipts that you can share and check.
+
+Not tested yet: real sites, Stripe's own checkout, the keychain fallback, 1Password, macOS and Windows. Drawn signatures do not work.

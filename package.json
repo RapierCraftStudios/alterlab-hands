@@ -1,0 +1,45 @@
+{
+  "name": "alterlab-hands",
+  "version": "0.1.0",
+  "description": "Do a browser task once with your AI tool, rerun it without a model, in accounts you are signed in to, with your approval and a receipt.",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "browser-automation",
+    "playwright",
+    "ai-agent",
+    "approval"
+  ],
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "AlterLab",
+  "homepage": "https://github.com/RapierCraftStudios/alterlab-hands#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RapierCraftStudios/alterlab-hands.git"
+  },
+  "bugs": {
+    "url": "https://github.com/RapierCraftStudios/alterlab-hands/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "hands": "bin/hands.mjs"
+  },
+  "exports": "./src/index.mjs",
+  "files": [
+    "bin",
+    "src",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test test/unit.test.mjs test/credentials.test.mjs",
+    "test:browser": "node --test --test-concurrency=1 test/browser.test.mjs test/examples.test.mjs test/credentials-browser.test.mjs test/buttons.test.mjs",
+    "examples": "node examples/run.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
