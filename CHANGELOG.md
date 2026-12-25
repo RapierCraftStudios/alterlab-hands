@@ -8,6 +8,7 @@ First public release.
 - A separate Chrome profile for each account, used only on the sites you list.
 - Anything that changes data waits for your approval. The README lists what this does not catch.
 - Saved logins from Bitwarden, with the system keychain as a fallback. Hands stores no secret.
+- A saved password or code goes only to the site it was saved for: other forms and requests are refused, and so is a form that changes after typing. Nothing is typed while Playwright writes a debug log, a trace or a HAR file.
 - Payment limits per card, per day and per shop. Anything outside them asks.
 - Site manifests that say what Hands may do on a site.
 - Signed receipts that you can share and check.

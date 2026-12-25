@@ -102,7 +102,7 @@ export async function stage() {
     site.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
-  return { play, stop, home, site, session, credentials, payments };
+  return { play, stop, home, site, session, credentials, payments, cdp: br.cdp };
 }
 if (process.argv[1]?.endsWith('run.mjs')) {
   const want = process.argv[2],

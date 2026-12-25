@@ -38,6 +38,18 @@ export function sameSite(a, b) {
   const two = (s) => (/^[\d.]+$|:/.test(s) ? s : s.split('.').slice(-2).join('.'));
   return two(x) === two(y);
 }
+/** Is this the login's own host (another port), or one below it? www.shop.example owns api.shop.example. No guess from the last two parts of a
+ *  name: under co.uk or github.io they belong to different people. */
+export function ownAddress(url, origin) {
+  const h = (u) => new URL(u).hostname.toLowerCase();
+  try {
+    const own = h(origin).replace(/^www\.(?=.*\.)/, ''),
+      to = h(url);
+    return to === h(origin) || (!/^[\d.]+$|:/.test(own) && own.includes('.') && (to === own || to.endsWith('.' + own)));
+  } catch {
+    return false;
+  }
+}
 /** Does the request carry a sign-in the page added itself? Then it acts for the user, even on another domain. */
 export const signedRequest = (headers = {}) =>
   Object.keys(headers).some((h) => /^(authorization|x-(api|auth|access|csrf|xsrf|session)[-\w]*|apikey|api-key)$/i.test(h));

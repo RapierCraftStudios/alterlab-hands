@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { Stop, originOf } from './util.mjs';
+import { Stop, hash, originOf } from './util.mjs';
 export const KINDS = ['username', 'password', 'totp_seed'];
 const NAME = /^[a-z0-9][a-z0-9-]{0,40}$/,
   local = (o) => /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(o),
@@ -186,6 +186,7 @@ export function checkOrigin(o) {
   if (!o.startsWith('https:') && !local(o)) throw new Error('a saved login needs an https address');
   return o;
 }
+const keyOf = ({ use_count, paused, ...e }) => hash(JSON.stringify(e));
 export class Credentials {
   constructor(home, { read = (s, o) => readSecret(s, { ...o, home }), now = Date.now } = {}) {
     this.home = home;
@@ -195,6 +196,28 @@ export class Credentials {
   }
   list() {
     return fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : [];
+  }
+  /** One change at a time, also between programs: read, change and write with nothing in between. */
+  #locked(fn) {
+    fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
+    const l = this.file + '.lock',
+      end = Date.now() + 5000;
+    for (;;) {
+      try {
+        fs.writeFileSync(l, String(process.pid), { flag: 'wx', mode: 0o600 });
+        break;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        // Never taken over by force: two programs doing that at once could both go on.
+        if (Date.now() > end) throw new Error(`the list of saved logins is locked by another program. If none is running, delete ${l}`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      fs.rmSync(l, { force: true });
+    }
   }
   #write(l) {
     fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
@@ -210,8 +233,11 @@ export class Credentials {
   add({ name, origin, sources, ask_each_time = true, use_limit, valid_until }) {
     if (!NAME.test(name || '')) throw new Error('login name: lowercase letters, digits, dashes');
     checkOrigin(origin);
-    const l = this.list();
-    if (l.some((x) => x.name === name)) throw new Error(`login ${name} exists`);
+    const taken = (l) => {
+      if (l.some((x) => x.name === name)) throw new Error(`login ${name} exists`);
+      return l;
+    };
+    taken(this.list());
     if (!Object.keys(sources || {}).length || Object.keys(sources).some((k) => !KINDS.includes(k)))
       throw new Error(`a login holds: ${KINDS.join(', ')}`);
     const src = Object.fromEntries(
@@ -219,17 +245,33 @@ export class Credentials {
     );
     if (use_limit !== undefined && !(Number.isInteger(use_limit) && use_limit > 0)) throw new Error('use limit: a whole number above 0');
     if (valid_until !== undefined && !(Date.parse(valid_until) > 0)) throw new Error('valid until: a date');
-    const e = { name, origin, sources: src, ask_each_time: ask_each_time !== false, use_limit, valid_until, use_count: 0, paused: false };
-    this.#write([...l, e]);
+    // id: a login that is removed and added again is another one, even if all the rest is the same.
+    const e = {
+      id: crypto.randomUUID(),
+      name,
+      origin,
+      sources: src,
+      ask_each_time: ask_each_time !== false,
+      use_limit,
+      valid_until,
+      use_count: 0,
+      paused: false,
+    };
+    this.#locked(() => this.#write([...taken(this.list()), e]));
     return e;
   }
   set(name, change) {
-    this.get(name);
-    this.#write(this.list().map((x) => (x.name === name ? { ...x, ...change } : x)));
+    const more = change.paused ? { rev: crypto.randomUUID() } : {}; // a pause ends an approval for good, also when it is lifted again
+    this.#locked(() => {
+      this.get(name);
+      this.#write(this.list().map((x) => (x.name === name ? { ...x, ...change, ...more } : x)));
+    });
   }
   remove(name) {
-    this.get(name);
-    this.#write(this.list().filter((x) => x.name !== name));
+    this.#locked(() => {
+      this.get(name);
+      this.#write(this.list().filter((x) => x.name !== name));
+    });
   }
   /** What a model may know: never a value, nor where the value is kept. */
   view() {
@@ -240,8 +282,8 @@ export class Credentials {
       paused,
     }));
   }
-  /** May this login be used here, now? Throws a Stop with the reason. */
-  usable(name, origin) {
+  /** May this login be used here, now? Throws a Stop with the reason. counted: this sign-in is already in the count. */
+  usable(name, origin, { counted = false } = {}) {
     const e = this.get(name),
       no = (why) => {
         throw new Stop(`stopped: the saved login "${name}" ${why}.`);
@@ -249,11 +291,27 @@ export class Credentials {
     if (e.origin !== origin) no(`is only for ${e.origin}, and this page is ${origin || 'not an ordinary page'}`);
     if (e.paused) no('is paused');
     if (e.valid_until && Date.parse(e.valid_until) < this.now()) no('has expired');
-    if (e.use_limit && e.use_count >= e.use_limit) no('has reached its use limit');
+    if (!counted && e.use_limit && e.use_count >= e.use_limit) no('has reached its use limit');
     return e;
   }
-  used(name) {
-    this.set(name, { use_count: (this.get(name).use_count || 0) + 1 });
+  /** The same, with a key that stays the same only as long as this is the same login with the same site, rules and sources. An approval is for
+   *  one key. A use does not change it, a pause does. */
+  prove(name, origin, o) {
+    const e = this.usable(name, origin, o);
+    return { ...e, key: keyOf(e) };
+  }
+  /** Counts one use. key: only if it is still the login that was approved. */
+  used(name, key) {
+    this.#locked(() => this.#count(name, key));
+  }
+  #count(name, key) {
+    const l = this.list(),
+      e = l.find((x) => x.name === name);
+    if (!e || (key !== undefined && keyOf(e) !== key))
+      throw new Stop(`stopped: the saved login "${name}" was changed meanwhile. Ask the user.`);
+    if (e.use_limit && e.use_count >= e.use_limit) throw new Stop(`stopped: the saved login "${name}" has reached its use limit.`);
+    e.use_count = (e.use_count || 0) + 1;
+    this.#write(l);
   }
   async value(e, field) {
     const kind = field === 'code' ? 'totp_seed' : field;

@@ -35,10 +35,10 @@ const reset = () => {
   site.state.writes.length = site.state.socket.length = site.state.reads.length = 0;
 };
 const T = (n, f) =>
-  test(n, { timeout: 90000 }, async () => {
+  test(n, { timeout: 90000 }, async (t) => {
     reset();
     try {
-      await f();
+      await f(t);
     } finally {
       for (const s of open) await s.close();
       open = [];
@@ -276,13 +276,18 @@ for (const w of ['service', 'shared', 'own']) {
     assert.deepEqual(paths(), [`POST /api/${w}`], o);
     assert.equal(asked.length, 1, asked.join('\n'));
   });
-  T(`worker: a socket message by a ${w} worker is held; its reads do not ask`, async () => {
+  T(`worker: a socket message by a ${w} worker is held; its reads do not ask`, async (t) => {
     const s = await S();
     answer = false;
     await s.act({ steps: [...ready(), { do: 'click', name: `Show ${w} read` }] });
-    await sleep(400);
+    // A read that comes late is not one that was lost: wait for it, and say how long it took.
+    const t0 = Date.now(),
+      came = () => site.state.reads.includes(`/api/jobs?by=${w}`);
+    while (!came() && Date.now() - t0 < 5000) await sleep(20);
+    t.diagnostic(`${w}: its read ${came() ? `came after ${Date.now() - t0} ms` : 'did not come within 5 s'}`);
+    assert.ok(came());
+    await sleep(Math.max(0, 400 - (Date.now() - t0)));
     assert.equal(asked.length, 0);
-    assert.ok(site.state.reads.includes(`/api/jobs?by=${w}`));
     await s.act({ steps: [{ do: 'click', name: `Show ${w} sock` }] });
     await sleep(600);
     assert.deepEqual(site.state.socket, []);

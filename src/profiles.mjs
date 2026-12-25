@@ -58,6 +58,39 @@ export function findChrome() {
   if (!f) throw new Error('Chrome not found: set HANDS_CHROME to its path');
   return f;
 }
+/** Chrome's own setting "Preload pages" is off in Hands' profiles. A page can ask Chrome to connect to an address early, and Chrome gives no
+ *  way to hold that until a new tab is guarded. It is read when Chrome starts. */
+const early = (p) => {
+  const d = chrome(p.dir),
+    all = (fs.existsSync(d) ? fs.readdirSync(d) : []).map((x) => path.join(d, x, 'Preferences')).filter((f) => fs.existsSync(f)),
+    first = path.join(d, 'Default', 'Preferences');
+  return all.includes(first) ? all : [first, ...all];
+};
+const OFF = 2;
+function noEarly(p) {
+  for (const f of early(p)) {
+    let s = {};
+    if (fs.existsSync(f))
+      try {
+        s = JSON.parse(fs.readFileSync(f, 'utf8'));
+      } catch {
+        throw new Error(`the Chrome settings of account ${p.name} could not be read: ${f}`);
+      }
+    if (s.net?.network_prediction_options === OFF) continue;
+    s.net = { ...s.net, network_prediction_options: OFF };
+    fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(f + '.hands', JSON.stringify(s), { mode: 0o600 });
+    fs.renameSync(f + '.hands', f);
+  }
+}
+const isOff = (p) =>
+  early(p).every((f) => {
+    try {
+      return JSON.parse(fs.readFileSync(f, 'utf8')).net?.network_prediction_options === OFF;
+    } catch {
+      return false;
+    }
+  });
 // Plain Chrome: no flags that hide or change anything.
 const args = (p, extra) => [
   `--user-data-dir=${chrome(p.dir)}`,
@@ -68,6 +101,7 @@ const args = (p, extra) => [
 ];
 /** For the user to sign in: an ordinary window that Hands is not connected to. */
 export function openForUser(p) {
+  noEarly(p);
   const c = spawn(findChrome(), args(p, p.sites), { stdio: 'ignore', detached: true });
   c.unref();
   return c.pid;
@@ -116,7 +150,11 @@ async function running(p) {
 }
 export async function launch(p, { timeout = 30000 } = {}) {
   const up = await running(p);
-  if (up) return { cdp: up, stop: async () => {} }; // the user's own window: leave it open
+  if (up) {
+    if (!isOff(p)) throw new Error(`"Preload pages" is on in Chrome for account ${p.name}. Close its window, and Hands turns it off.`);
+    return { cdp: up, stop: async () => {} }; // the user's own window: leave it open
+  }
+  noEarly(p);
   fs.rmSync(path.join(chrome(p.dir), 'DevToolsActivePort'), { force: true });
   const c = spawn(findChrome(), args(p, ['--remote-debugging-port=0', 'about:blank']), { stdio: 'ignore' });
   let gone = false,

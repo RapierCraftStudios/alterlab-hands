@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import {
@@ -25,11 +26,13 @@ import { Receipts } from '../src/receipts.mjs';
 import { Approver } from '../src/approver.mjs';
 import { Manifest, validate, covers, loadManifests, installManifest } from '../src/manifest.mjs';
 import { ALLOWED, Hatch } from '../src/cdp.mjs';
-import { addProfile, batch, checkBatch, lockProfile, pool } from '../src/profiles.mjs';
+import { addProfile, batch, checkBatch, lockProfile, openForUser, pool } from '../src/profiles.mjs';
 import { applyRules, handover, load, swap, taskFile } from '../src/tasks.mjs';
 import { serve, tools } from '../src/server.mjs';
+import { Next } from '../src/field.mjs';
 import { hook } from '../src/sockets.mjs';
-import { WORKER_ALLOWED } from '../src/workers.mjs';
+import { Relay } from '../src/relay.mjs';
+import { BRACE, BRACE_FRAMES, OFFLINE, ONLINE, UNBRACE, WORKER_ALLOWED, Workers } from '../src/workers.mjs';
 import { hash, plain, sleep } from '../src/util.mjs';
 import { manifest, HIDDEN, ORDINARY } from './site.mjs';
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hands-unit-')),
@@ -362,9 +365,58 @@ test('CDP hatch: only listed commands, none that changes identity', async () => 
   ])
     assert.throws(() => h.send(m), /not allowed/, m);
   assert.deepEqual(sent, ['DOM.focus']);
-  assert.ok(![...ALLOWED, ...WORKER_ALLOWED].some((m) => /^(Emulation|Network|Storage|WebAuthn)\.|UserAgent|addScript|Cookie/.test(m)));
+  // One exception, and only in its two exact forms: see the next test.
+  const rest = WORKER_ALLOWED.filter((m) => m !== 'Network.emulateNetworkConditions');
+  assert.equal(rest.length, WORKER_ALLOWED.length - 1);
+  assert.ok(![...ALLOWED, ...rest].some((m) => /^(Emulation|Network|Storage|WebAuthn)\.|UserAgent|addScript|Cookie/.test(m)));
   assert.throws(() => ALLOWED.push('x'));
   assert.ok(!JSON.stringify(tools).match(/cdp/i), 'the model is never offered raw CDP');
+});
+test('of Chrome\'s network commands only "offline" and "online again" can be sent', () => {
+  const sent = [],
+    w = new Workers();
+  w.ws = { readyState: 1, send: (x) => sent.push(JSON.parse(x)) };
+  const h = new Hatch({ send: async (m) => sent.push(m) }),
+    // Every one that Chrome has, from the list that comes with Playwright.
+    list = fs.readFileSync(new URL('types/protocol.d.ts', import.meta.resolve('playwright-core/package.json')), 'utf8'),
+    all = [...new Set([...list.matchAll(/"(Network\.\w+)": Network\.\w+Parameters/g)].map((m) => m[1]))],
+    one = 'Network.emulateNetworkConditions';
+  assert.ok(all.length > 30 && all.includes(one) && all.includes('Network.setExtraHTTPHeaders'), `${all.length} commands`);
+  for (const m of all) {
+    assert.throws(() => h.send(m, OFFLINE), /not allowed/, m);
+    if (m !== one) for (const p of [undefined, {}, OFFLINE]) assert.throws(() => w.send(m, p, 'x'), /not allowed/, m);
+  }
+  for (const p of [
+    undefined,
+    {},
+    { ...OFFLINE },
+    { ...OFFLINE, latency: 100 },
+    { ...ONLINE, downloadThroughput: 1000 },
+    { ...ONLINE, connectionType: 'cellular3g' },
+  ])
+    assert.throws(() => w.send(one, p, 'x'), /not allowed/, JSON.stringify(p));
+  assert.throws(() => (OFFLINE.latency = 5));
+  for (const p of [undefined, { url: 'about:blank' }, { url: 'https://shop.example' }])
+    assert.throws(() => w.send('Page.navigate', p, 'x'), /not allowed/);
+  // Those that stop code for a moment, too: only in the places they are for.
+  for (const [m, p] of [
+    ['Debugger.setInstrumentationBreakpoint', { instrumentation: 'beforeScriptExecution' }],
+    ['Debugger.setBreakpointByUrl', { url: 'https://shop.example/app.js', lineNumber: 0 }],
+    ['Debugger.evaluateOnCallFrame', { callFrameId: '1', expression: 'document.cookie' }],
+    ['DOMDebugger.setDOMBreakpoint', { nodeId: 1, type: 'subtree-modified' }],
+    ['DOMDebugger.setDOMBreakpoint', { nodeId: 7, type: 'subtree-modified' }],
+  ])
+    assert.throws(() => w.send(m, p, 'x'), /not allowed/, m);
+  assert.equal(sent.length, 0);
+  for (const p of [OFFLINE, ONLINE]) w.send(one, p, 'x').catch(() => {});
+  assert.deepEqual(
+    sent.map((x) => [x.method, x.params]),
+    [
+      [one, { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+      [one, { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+    ],
+  );
+  w.ws.readyState = 3;
 });
 test('CDP hatch: the guard blocks when the decision fails', async () => {
   const on = {},
@@ -599,4 +651,512 @@ test('icons named after actions are not actions; addresses that act on something
   for (const y of ['/item/4/delete', '/item/4/delete?id=4', '/delete.gif?id=5', '/x.gif?action=delete']) assert.ok(actingAsset(S + y), y);
   for (const y of ['/collect/click', '/api/analytics', '/rum', '/v1/metrics']) assert.ok(counter(S + y), y);
   for (const y of ['/api/close', '/api/track/5/delete', '/api/b/3', '/save']) assert.ok(!counter(S + y), y);
+});
+test('"Preload pages" is turned off in a profile of Hands, and the other settings stay', () => {
+  const home = tmp(),
+    p = addProfile(home, 'one', { sites: ['https://shop.example'] }),
+    f = path.join(p.dir, 'chrome', 'Default', 'Preferences'),
+    was = process.env.HANDS_CHROME;
+  process.env.HANDS_CHROME = process.execPath; // no browser is needed here
+  try {
+    const start = () => openForUser(p);
+    start();
+    assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).net.network_prediction_options, 2);
+    fs.writeFileSync(f, JSON.stringify({ a: 1, net: { b: 2, network_prediction_options: 0 } }));
+    start();
+    assert.deepEqual(JSON.parse(fs.readFileSync(f, 'utf8')), { a: 1, net: { b: 2, network_prediction_options: 2 } });
+    fs.writeFileSync(f, '{ cut');
+    assert.throws(start, /could not be read/);
+    assert.equal(fs.readFileSync(f, 'utf8'), '{ cut');
+  } finally {
+    if (was === undefined) delete process.env.HANDS_CHROME;
+    else process.env.HANDS_CHROME = was;
+  }
+});
+
+test("Playwright's connection: what is new is let go only once it may start; the rest passes unchanged", async (t) => {
+  const Real = globalThis.WebSocket,
+    sent = [],
+    got = [];
+  let ws;
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ws = this;
+      queueMicrotask(() => this.onopen());
+    }
+    send(x) {
+      sent.push(JSON.parse(x));
+    }
+    close() {
+      this.onclose();
+    }
+  };
+  t.after(() => (globalThis.WebSocket = Real));
+  const may = {},
+    r = await new Relay(({ id }) => new Promise((ok, no) => (may[id] = { ok, no }))).open('ws://x/');
+  let left = 0;
+  r.onmessage = (m) => got.push(m);
+  r.onclose = () => left++;
+  const attach = (id, type, waitingForDebugger = true) =>
+      ws.onmessage({
+        data: JSON.stringify({
+          method: 'Target.attachedToTarget',
+          params: { sessionId: 's' + id, waitingForDebugger, targetInfo: { targetId: id, type } },
+        }),
+      }),
+    go = (id) => ({ id: 1, method: 'Runtime.runIfWaitingForDebugger', sessionId: 's' + id }),
+    off = (id) => ({ id: 2, method: 'Target.detachFromTarget', params: { sessionId: 's' + id } }),
+    out = () => sent.splice(0),
+    tick = () => new Promise((ok) => setTimeout(ok));
+  for (const type of ['page', 'worker', 'shared_worker']) {
+    attach(type, type);
+    r.send(go(type));
+    r.send(off(type));
+    r.send({ id: 3, method: 'Runtime.enable', sessionId: 's' + type });
+    await tick();
+    assert.deepEqual(out(), [{ id: 3, method: 'Runtime.enable', sessionId: 's' + type }], type);
+    may[type].ok(true);
+    await tick();
+    assert.deepEqual(out(), [go(type), off(type)], type);
+    r.send(go(type));
+    assert.deepEqual(out(), [go(type)], 'it is not new any more');
+  }
+  // One that may not start is closed as it stands. Its caller gets an answer, also for what comes later.
+  const closes = (id, m) =>
+    id === 'worker-no'
+      ? m.method === 'Runtime.evaluate' && m.params.expression === 'close()' && m.sessionId === 's' + id
+      : m.method === 'Target.closeTarget' && m.params.targetId === id;
+  for (const [id, type, end] of [
+    ['no', 'shared_worker', (x) => x.ok(false)],
+    ['odd', 'page', (x) => x.ok('yes')],
+    ['error', 'page', (x) => x.no(new Error('invented'))],
+    ['worker-no', 'worker', (x) => x.ok(false)],
+    ['late', 'page', () => {}],
+  ]) {
+    r.limit = id === 'late' ? 50 : 40000;
+    attach(id, type);
+    got.length = 0;
+    r.send(go(id));
+    r.send(off(id));
+    end(may[id]);
+    await new Promise((ok) => setTimeout(ok, id === 'late' ? 120 : 5));
+    const o = out();
+    assert.equal(o.length, 1, id);
+    assert.ok(closes(id, o[0]), id);
+    assert.deepEqual(got.map((m) => [m.id, m.sessionId, !!m.error]), [[1, 's' + id, true], [2, undefined, true]], id); // prettier-ignore
+    ws.onmessage({ data: JSON.stringify({ id: o[0].id, result: {} }) });
+    r.send(go(id));
+    may[id].ok(true);
+    await tick();
+    assert.deepEqual([out(), got.length], [[], 3], `${id}: a later yes changes nothing`);
+  }
+  // One that has closed: what waited for it is answered, and never sent.
+  attach('gone', 'page');
+  got.length = 0;
+  r.send(go('gone'));
+  r.send(off('gone'));
+  ws.onmessage({ data: JSON.stringify({ method: 'Target.detachedFromTarget', params: { sessionId: 'sgone' } }) });
+  assert.deepEqual(got.map((m) => m.id), [1, 2, undefined]); // prettier-ignore
+  may.gone.ok(true);
+  await tick();
+  assert.deepEqual(out(), []);
+  got.length = 0;
+  // Those that already run. And a service worker: Chrome answers nobody for it before pages have left it, so only its start is held.
+  attach('old', 'page', false);
+  attach('sw', 'service_worker');
+  for (const id of ['old', 'sw']) r.send(go(id));
+  r.send(off('sw'));
+  await tick();
+  assert.deepEqual(out(), [go('old'), off('sw')]);
+  may.sw.ok(true);
+  await tick();
+  assert.deepEqual(out(), [go('sw')]);
+  assert.equal(got.length, 2);
+  r.close();
+  assert.equal(left, 1);
+  r.send(go('old'));
+});
+
+/** Chrome's side of the guard's connection, made up. hold(m): this one gets no answer yet. says(m): what Chrome answers instead, if anything.
+ *  wide: is a saved login on a page? */
+async function guardWith(t, hold, says = () => undefined, wide = true) {
+  const Real = globalThis.WebSocket,
+    sent = [],
+    held = [];
+  let ws;
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ws = this;
+      queueMicrotask(() => this.onopen());
+    }
+    send(x) {
+      const m = JSON.parse(x);
+      sent.push(m);
+      if (hold(m)) held.push(m);
+      else this.answer(m);
+    }
+    answer(m, error) {
+      const other = error ? undefined : says(m);
+      if (other) return void queueMicrotask(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...other }) }));
+      const result = {
+        'Runtime.evaluate': { result: { value: true } },
+        'DOM.getDocument': { root: { nodeId: 1 } },
+        'Target.getTargets': { targetInfos: [] },
+      };
+      queueMicrotask(() =>
+        this.onmessage({ data: JSON.stringify(error ? { id: m.id, error } : { id: m.id, result: result[m.method] || {} }) }),
+      );
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose();
+    }
+  };
+  t.after(() => (globalThis.WebSocket = Real));
+  const lost = [],
+    w = await Workers.open('ws://x/', async () => true, () => {}, undefined, undefined, undefined, (ids) => lost.push(ids)); // prettier-ignore
+  if (wide) await w.wide();
+  const news = (method, params, sessionId) => ws.onmessage({ data: JSON.stringify({ method, params, sessionId }) });
+  return {
+    w, ws, sent, held, lost,
+    comes: (sessionId, targetId, type, by) => news('Target.attachedToTarget', { sessionId, waitingForDebugger: true, targetInfo: { targetId, type, url: 'https://shop.example/' } }, by),
+    leaves: (sessionId) => news('Target.detachedFromTarget', { sessionId }),
+    started: (sid) => sent.some((m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === sid),
+  }; // prettier-ignore
+}
+const soon = (p, ms = 300) => Promise.race([p, sleep(ms).then(() => 'waiting')]);
+test('the guard: when its connection ends, nothing that waits may start; when Hands leaves, everything may', async (t) => {
+  for (const type of ['page', 'worker', 'shared_worker'])
+    for (const [when, end, may] of [
+      ['lost', (g) => g.ws.close(), false],
+      ['left', (g) => g.w.close(), true],
+    ]) {
+      const what = `${type}, ${when}`;
+      const g = await guardWith(t, (m) => m.sessionId === 's1' && ['Runtime.addBinding', 'Debugger.enable'].includes(m.method));
+      g.comes('s1', 'a', type);
+      const seen = g.w.may({ id: 'a', type, url: 'https://shop.example/' }),
+        unseen = g.w.may({ id: 'b', type, url: 'https://shop.example/' });
+      assert.equal(await soon(Promise.race([seen, unseen]), 50), 'waiting', what);
+      end(g);
+      assert.deepEqual([await soon(seen, 3000), await soon(unseen, 3000)], [may, may], what);
+      assert.equal(await soon(g.w.may({ id: 'c', type, url: 'https://shop.example/' })), may, `${what}: one that comes later`);
+      assert.deepEqual(g.lost, may ? [] : [type === 'page' ? ['a'] : []], what);
+    }
+});
+test("a tab that starts before its whole guard is there: Playwright's connection keeps it offline and halts it until then, or until it is closed", async (t) => {
+  // What the guard answers: started early, and then the whole guard comes, does not come, or its connection ends.
+  for (const how of ['comes', 'fails', 'ends']) {
+    const g = await guardWith(t, (m) => m.sessionId === 's1' && m.method === 'Fetch.enable');
+    g.comes('s1', 'a', 'page');
+    const may = await soon(g.w.may({ id: 'a', type: 'page', url: '' }));
+    assert.equal(typeof may.until?.then, 'function', how);
+    assert.equal(await soon(may.until, 50), 'waiting', how);
+    may.goes();
+    if (how === 'ends') g.ws.close();
+    else g.ws.answer(g.held[0], how === 'fails' ? { message: 'invented' } : undefined);
+    assert.equal(await soon(may.until, 3000), how === 'comes', how);
+    if (how === 'ends') assert.deepEqual(g.lost, [['a']]);
+    g.w.close();
+  }
+  // What the relay does with it.
+  const Real = globalThis.WebSocket,
+    tick = () => new Promise((ok) => setTimeout(ok, 5));
+  t.after(() => (globalThis.WebSocket = Real));
+  for (const [how, refused] of [
+    ['comes'],
+    ['fails'],
+    ['fails', 'Debugger.enable'],
+    ['fails', 'Runtime.evaluate'],
+    ['fails', 'Network.emulateNetworkConditions'],
+  ]) {
+    const sent = [],
+      what = `${how}, ${refused}`;
+    let ws, whole;
+    globalThis.WebSocket = class {
+      readyState = 1;
+      constructor() {
+        ws = this;
+        queueMicrotask(() => this.onopen());
+      }
+      send(x) {
+        const m = JSON.parse(x);
+        sent.push(m);
+        const r = m.method === refused ? { error: { message: 'invented' } } : { result: { result: { value: true } } };
+        if (m.id > 1000) queueMicrotask(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...r }) }));
+      }
+      close() {}
+    };
+    const until = new Promise((ok) => (whole = ok)),
+      r = await new Relay(async () => ({ until, held: Promise.resolve(true), goes() {} }), {
+        brace: BRACE,
+        frames: BRACE_FRAMES,
+        unbrace: UNBRACE,
+      }).open('ws://x/'),
+      out = () => sent.splice(0).map((m) => (m.params?.offline === undefined ? m.method : m.params.offline ? 'offline' : 'online'));
+    ws.onmessage({
+      data: JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 's', waitingForDebugger: true, targetInfo: { targetId: 'a', type: 'page' } },
+      }),
+    });
+    r.send({ id: 1, method: 'Runtime.runIfWaitingForDebugger', sessionId: 's' });
+    await tick();
+    const on = ['offline', 'Debugger.enable', 'Runtime.evaluate'];
+    if (refused) {
+      assert.deepEqual(out(), on, `${what}: it does not start without them`);
+      whole(false);
+      await tick();
+      assert.deepEqual(out(), ['Target.closeTarget'], what);
+      continue;
+    }
+    assert.deepEqual(out(), [...on, 'Debugger.setBreakpointByUrl', 'Runtime.runIfWaitingForDebugger'], what);
+    whole(how === 'comes');
+    await tick();
+    assert.deepEqual(out(), how === 'comes' ? ['online', 'Debugger.disable'] : [], what);
+    if (how === 'comes') continue;
+    await r.end('a');
+    await tick();
+    assert.deepEqual(out(), ['Page.navigate', 'Target.closeTarget'], `${what}: emptied, and closed while they are still on`);
+  }
+});
+test('the guard: a worker seen through two connections starts only with a guard on one that is still there', async (t) => {
+  for (const type of ['shared_worker', 'service_worker'])
+    for (const first of ['fails', 'is refused as gone']) {
+      const what = `${type}, the first ${first}`,
+        g = await guardWith(
+          t,
+          (m) => m.method === 'Runtime.addBinding' || (m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 's1'),
+        );
+      g.comes('s1', 'a', type);
+      g.comes('s2', 'a', type);
+      const may = g.w.may({ id: 'a', type, url: 'https://shop.example/' });
+      // The first one ends before its guard is in place.
+      g.leaves('s1');
+      for (const m of g.held.splice(0))
+        if (m.sessionId === 's1') g.ws.answer(m, first === 'fails' ? { message: 'Session with given id not found.' } : undefined);
+      assert.equal(await soon(may), 'waiting', what);
+      assert.ok(!g.started('s1') && !g.started('s2'), `${what}: nothing is let go`);
+      const own =
+        g.held.find((m) => m.sessionId === 's2' && m.method === 'Runtime.addBinding') ??
+        g.sent.find((m) => m.sessionId === 's2' && m.method === 'Runtime.addBinding');
+      assert.ok(own, `${what}: the second one sets up its own guard`);
+      g.ws.answer(own);
+      assert.equal(await soon(may), true, what);
+      assert.ok(g.started('s2') && !g.started('s1'), `${what}: then it starts`);
+      g.w.close();
+    }
+  // And where the second one's own guard fails, it never starts.
+  const g = await guardWith(t, (m) => m.method === 'Runtime.addBinding');
+  g.comes('s1', 'a', 'shared_worker');
+  g.comes('s2', 'a', 'shared_worker');
+  g.leaves('s1');
+  await sleep(20);
+  g.ws.answer(
+    g.held.find((m) => m.sessionId === 's2'),
+    { message: 'invented' },
+  );
+  assert.equal(await soon(g.w.may({ id: 'a', type: 'shared_worker', url: 'https://shop.example/' })), false);
+  assert.ok(!g.started('s1') && !g.started('s2'));
+  g.w.close();
+});
+
+/** Chrome answers each of these, and none of them says that this part of a worker's guard is there. */
+const UNSURE = {
+  'the hold on its sockets threw': [
+    'Runtime.evaluate',
+    { result: { result: { type: 'object', subtype: 'error' }, exceptionDetails: { exceptionId: 1, text: 'Uncaught' } } },
+  ],
+  'it threw, and yet there is a true': [
+    'Runtime.evaluate',
+    { result: { result: { type: 'boolean', value: true }, exceptionDetails: { exceptionId: 1, text: 'Uncaught' } } },
+  ],
+  'no value': ['Runtime.evaluate', { result: { result: { type: 'undefined' } } }],
+  'an empty answer': ['Runtime.evaluate', { result: {} }],
+  'the hold says no': ['Runtime.evaluate', { result: { result: { type: 'boolean', value: false } } }],
+  'something else than true': ['Runtime.evaluate', { result: { result: { type: 'string', value: 'true' } } }],
+  'its own workers cannot be held': ['Target.setAutoAttach', { error: { message: 'invented' } }],
+  'its requests cannot be held': ['Fetch.enable', { error: { message: 'invented' } }],
+};
+test('the guard: a worker starts only if Chrome says of every part of its guard that it is there', async (t) => {
+  const url = 'https://shop.example/',
+    set = (m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('hands-hold.js'),
+    odd =
+      (sid, [method, answer]) =>
+      (m) =>
+        m.sessionId === sid && m.method === method && (method !== 'Runtime.evaluate' || set(m)) ? answer : undefined;
+  for (const type of ['worker', 'shared_worker', 'service_worker'])
+    for (const wide of [true, false])
+      for (const [k, x] of [...Object.entries(UNSURE), ['all of it is there', ['none']]]) {
+        const good = x[0] === 'none',
+          what = `${type}, ${wide ? 'a' : 'no'} saved login, ${k}`;
+        // The connection that comes first.
+        let g = await guardWith(t, () => false, odd('s1', x), wide);
+        g.comes('s1', 'a', type);
+        assert.equal(await soon(g.w.may({ id: 'a', type, url })), good, what);
+        assert.equal(g.started('s1'), good, what);
+        // And no saved login is typed while such a worker is there.
+        if (!good) await assert.rejects(g.w.wide(), /could not be watched/, what);
+        g.w.close();
+        if (type === 'worker') continue;
+        // The one that takes over from it: its own guard counts, whatever was said of the first one.
+        g = await guardWith(t, (m) => m.sessionId === 's1' && m.method === 'Runtime.addBinding', odd('s2', x), wide);
+        g.comes('s1', 'a', type);
+        g.comes('s2', 'a', type);
+        const may = g.w.may({ id: 'a', type, url });
+        assert.equal(await soon(may, 20), 'waiting', what);
+        g.leaves('s1');
+        g.ws.answer(g.held[0], { message: 'Session with given id not found.' });
+        assert.equal(await soon(may), good, `${what}: the second connection`);
+        assert.equal(g.started('s2'), good, `${what}: the second connection`);
+        assert.ok(!g.started('s1'), what);
+        g.w.close();
+      }
+  // No answer at all is not a yes either.
+  const g = await guardWith(t, set);
+  g.comes('s1', 'a', 'shared_worker');
+  assert.equal(await soon(g.w.may({ id: 'a', type: 'shared_worker', url })), 'waiting');
+  assert.ok(!g.started('s1'));
+  g.w.close();
+});
+test("the guard: a page's own worker has no hold on requests of its own only where Chrome does not know that command", async (t) => {
+  for (const [message, may] of [
+    ["'Fetch.enable' wasn't found", true],
+    ['Internal error', false],
+  ]) {
+    const g = await guardWith(
+      t,
+      () => false,
+      (m) =>
+        m.sessionId === 's1' && m.method === 'Fetch.enable'
+          ? { error: { message } }
+          : m.method === 'Target.attachToTarget'
+            ? { result: { sessionId: 'page' } }
+            : undefined,
+    );
+    await g.w.page('p');
+    g.comes('s1', 'a', 'worker', 'page');
+    assert.equal(await soon(g.w.may({ id: 'a', type: 'worker', url: 'https://shop.example/' })), may, message);
+    assert.equal(g.started('s1'), may, message);
+    g.w.close();
+  }
+});
+test('the hold on socket messages says yes only if it is there', () => {
+  const run = (WebSocket) => vm.runInNewContext(`(${hook})({ BINDING: 'b', KEY: 'k', hold: 1 })`, { WebSocket });
+  class Open {}
+  Open.prototype.send = () => {};
+  assert.equal(run(Open), true);
+  class Locked {}
+  Locked.prototype.send = () => {};
+  Object.freeze(Locked.prototype);
+  assert.equal(run(Locked), false);
+  assert.equal(run(undefined), true, 'nothing to hold');
+});
+/** A place where scripts run, as Chrome has one for each page and worker. */
+const realm = () => {
+  const c = vm.createContext({ setTimeout });
+  vm.runInContext('globalThis.WebSocket = class WebSocket { send() {} }', c);
+  return c;
+};
+/** What a script there can do to the hold after it was confirmed, and whether it is still there then. */
+const LATER = {
+  nothing: ['', true],
+  'the constructor is wrapped': ['WebSocket = new Proxy(WebSocket, {})', true],
+  'a class built on it': ['WebSocket = class extends WebSocket { send(d) { super.send(d) } }', true],
+  'another function': ['WebSocket.prototype.send = function () {}', false],
+  'a function around it': ['{ const f = WebSocket.prototype.send; WebSocket.prototype.send = function (d) { f.call(this, d) } }', false],
+  'it is deleted': ['delete WebSocket.prototype.send', false],
+  'a getter that gives it': [
+    "{ const f = WebSocket.prototype.send; Object.defineProperty(WebSocket.prototype, 'send', { get: () => f }) }",
+    false,
+  ],
+  'another class': ['WebSocket = class { send() {} }', false],
+  'another function, and no class any more': ['WebSocket.prototype.send = function () {}; delete globalThis.WebSocket', false],
+};
+test('the hold on socket messages is looked at again at every call', () => {
+  for (const [what, [js, there]] of Object.entries(LATER)) {
+    const c = realm(),
+      ask = (hold) => vm.runInContext(`(${hook})({ BINDING: 'b', KEY: 'k', hold: ${hold} })`, c);
+    assert.deepEqual([ask(0), ask(1000)], [true, true], what);
+    vm.runInContext(js, c);
+    assert.deepEqual([ask(0), ask(1000)], [there, there], what);
+  }
+  // Put back, it is there again: the answer is about now.
+  const c = realm(),
+    ask = () => vm.runInContext(`(${hook})({ BINDING: 'b', KEY: 'k', hold: 0 })`, c);
+  ask();
+  vm.runInContext('was = WebSocket.prototype.send; WebSocket.prototype.send = () => {}', c);
+  assert.equal(ask(), false);
+  vm.runInContext('WebSocket.prototype.send = was', c);
+  assert.equal(ask(), true);
+});
+test('the guard: neither a renewal nor another connection to the same worker relies on an earlier yes', async (t) => {
+  for (const type of ['shared_worker', 'service_worker'])
+    for (const [k, [js, there]] of Object.entries(LATER))
+      for (const how of ['renewed', 'another connection']) {
+        const what = `${type}, ${k}, ${how}`,
+          c = realm(), // one worker, whichever connection asks
+          asked = [],
+          g = await guardWith(
+            t,
+            () => false,
+            (m) => {
+              if (m.method !== 'Runtime.evaluate' || !m.params.expression.includes('hands-hold.js')) return;
+              const value = vm.runInContext(m.params.expression, c);
+              asked.push([m.sessionId, value]);
+              return { result: { result: { type: typeof value, value } } };
+            },
+          );
+        g.comes('s1', 'a', type);
+        g.comes('s2', 'a', type);
+        assert.equal(await soon(g.w.may({ id: 'a', type, url: 'https://shop.example/' })), true, what);
+        await g.w.hold(1000, true);
+        vm.runInContext(js, c);
+        if (how === 'another connection') {
+          g.leaves('s1');
+          assert.equal(await soon(g.w.may({ id: 'a', type, url: 'https://shop.example/' })), there, what);
+          assert.deepEqual(asked.at(-1), ['s2', there], `${what}: it asked for itself`);
+          await (there ? g.w.wide() : assert.rejects(g.w.wide(), /could not be watched/, what));
+        }
+        await (there ? g.w.hold(1000, true) : assert.rejects(g.w.hold(1000, true), /could not be watched/, what));
+        g.w.close();
+      }
+});
+
+test('a sign-in goes on only in the document that sending its own form led to', () => {
+  const S1 = 'https://shop.example',
+    form = (url) => ['asks', { reason: 'formSubmissionPost', url }],
+    script = (url) => ['asks', { reason: 'scriptInitiated', url }],
+    goes = (url, loaderId) => ['goes', { url, loaderId }];
+  for (const [what, sent, news, now, want] of [
+    ['its form', S1 + '/next', [form(S1 + '/next'), goes(S1 + '/next', 'a')], 'a', true],
+    ['its form, and a move inside the page', S1 + '/next', [script(S1 + '/#x'), form(S1 + '/next'), goes(S1 + '/next', 'a')], 'a', true],
+    ['no form was sent', '', [form(S1 + '/next'), goes(S1 + '/next', 'a')], 'a', false],
+    [
+      'its form led nowhere, then a script',
+      S1 + '/next',
+      [form(S1 + '/next'), goes(S1 + '/next', 'a'), script(S1 + '/b'), goes(S1 + '/b', 'b')],
+      'b',
+      false,
+    ],
+    [
+      'its form led nowhere, then the same form by script',
+      S1 + '/next',
+      [form(S1 + '/next'), goes(S1 + '/next', 'a'), form(S1 + '/next'), goes(S1 + '/next', 'b')],
+      'b',
+      false,
+    ],
+    ['its form led nowhere, then back', S1 + '/next', [form(S1 + '/next'), goes(S1 + '/next', 'a'), goes(S1 + '/old', 'b')], 'b', false],
+    ['another form', S1 + '/next', [form(S1 + '/other'), goes(S1 + '/other', 'a')], 'a', false],
+    ['a script at the same time', S1 + '/next', [form(S1 + '/next'), script(S1 + '/b'), goes(S1 + '/b', 'a')], 'a', false],
+    ['a script to the same address', S1 + '/next', [script(S1 + '/next'), goes(S1 + '/next', 'a')], 'a', false],
+    ['Chrome does not tell', S1 + '/next', [], 'a', false],
+  ]) {
+    const page = {},
+      n = new Next(page, S1, () => {});
+    if (sent) Next.said(page, { name: 'handsNewField', payload: `${n.n} sent ${sent}` });
+    for (const [m, e] of news) Next[m](page, e);
+    assert.equal(n.led(now), want, what);
+  }
 });

@@ -10,6 +10,7 @@ export const ALLOWED = Object.freeze([
   'Fetch.failRequest', // hold a write until it is approved
   'Page.enable',
   'Page.getFrameTree', // tell a new page from an in-page change
+  'Page.createIsolatedWorld', // look at the field of a saved login where the page's scripts cannot interfere (field.mjs)
   'DOM.getDocument',
   'DOM.getContentQuads',
   'DOM.scrollIntoViewIfNeeded',
@@ -18,6 +19,7 @@ export const ALLOWED = Object.freeze([
   'DOM.resolveNode',
   'Runtime.callFunctionOn',
   'Runtime.releaseObject',
+  'Runtime.addBinding', // only in Hands' own script world: a new field tells of itself (field.mjs)
   'Input.insertText',
   'Target.getTargetInfo', // which page this is; workers.mjs has its own short list
   'Browser.getWindowForTarget',
@@ -26,6 +28,20 @@ export const ALLOWED = Object.freeze([
 ]);
 /** Everything that can carry a change to a server. Styles and fonts are left alone. */
 export const HELD = ['XHR', 'Fetch', 'Document', 'Ping', 'Image', 'Script', 'Media', 'EventSource', 'Other'];
+export const patterns = (wide) =>
+  wide
+    ? [{ urlPattern: '*', requestStage: 'Request' }]
+    : HELD.map((resourceType) => ({ urlPattern: '*', resourceType, requestStage: 'Request' }));
+/** A held request as the rules see it. unread: it has a body that Chrome does not show here. */
+export const asked = (q, resourceType) => ({
+  method: q.method,
+  url: q.url,
+  body: q.postData,
+  unread: !!q.hasPostData && !q.postData,
+  headers: q.headers,
+  document: resourceType === 'Document',
+  script: ['XHR', 'Fetch'].includes(resourceType),
+});
 export class Hatch {
   constructor(session) {
     this.s = session;
@@ -43,7 +59,8 @@ export class Hatch {
 
   // ----- write guard. Playwright's own page.route() turns the browser cache off; this does not. -----
   /** decide({method, url, body, headers}) resolves to true (send) or false (block). Reads go straight on, unless they open a new page or the address reads like an action. */
-  async guard(decide, onDocument) {
+  /** leaks(r): looks at every request before that, and says whether it carries a saved login somewhere else. */
+  async guard(decide, onDocument, leaks = () => false) {
     let main;
     this.s.on('Fetch.requestPaused', async ({ requestId, request, resourceType, frameId, redirectedRequestId }) => {
       let ok = true;
@@ -54,22 +71,18 @@ export class Hatch {
               ? actingUrl(request.url, resourceType !== 'Document')
               : actingAsset(request.url),
         opens = resourceType === 'Document' && frameId === main;
-      if (acting || opens || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
-        try {
-          ok = await decide({
-            method: request.method,
-            url: request.url,
-            body: request.postData,
-            headers: request.headers,
-            acting,
-            document: resourceType === 'Document',
-            main: opens,
-            redirected: !!redirectedRequestId,
-            beacon: resourceType === 'Ping',
-          });
-        } catch {
-          ok = false;
-        }
+      const r = {
+        ...asked(request, resourceType),
+        acting,
+        main: opens,
+        redirected: !!redirectedRequestId,
+        beacon: resourceType === 'Ping',
+      };
+      try {
+        if (await leaks(r, { frameId, request, resourceType })) ok = false;
+        else if (acting || opens || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) ok = await decide(r);
+      } catch {
+        ok = false;
       }
       await (
         ok
@@ -78,11 +91,15 @@ export class Hatch {
       ).catch(() => {}); // the page may have gone
     });
     this.s.on('Page.frameNavigated', ({ frame }) => {
-      if (!frame.parentId) onDocument();
+      if (!frame.parentId) onDocument(frame.loaderId);
     });
     await this.send('Page.enable');
     main = (await this.send('Page.getFrameTree')).frameTree?.frame.id;
-    await this.send('Fetch.enable', { patterns: HELD.map((resourceType) => ({ urlPattern: '*', resourceType, requestStage: 'Request' })) });
+    await this.send('Fetch.enable', { patterns: patterns(false) });
+  }
+  /** From now on also styles, fonts and everything else: their addresses can carry a value too. */
+  wide() {
+    return this.send('Fetch.enable', { patterns: patterns(true) });
   }
 
   // ----- closed shadow roots: Playwright's selectors and snapshot cannot see inside them -----
