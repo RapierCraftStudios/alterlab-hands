@@ -12,6 +12,7 @@ import { FAKE } from '../examples/site.mjs';
 import { Approver, Credentials, Receipts, Session, addProfile, runInProfile, save, serve } from '../src/index.mjs';
 import { LoginStore } from '../src/store.mjs';
 import { TRAP, traps } from './trap-site.mjs';
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hands-home-')); // what Hands keeps outside its folder goes here
 let g, t;
 before(async () => {
   [g, t] = await Promise.all([stage(), traps()]);
@@ -233,3 +234,59 @@ trap('H5: with a trusted AI tool the person is asked, and the model cannot answe
   assert.match(r.text, /declined/);
   assert.equal(await s.page.getByLabel('Password').inputValue(), '');
 });
+
+// ----- the last moment -----
+const box = (s, l = 'Password') => s.page.getByLabel(l).first().inputValue();
+trap('H1: a login that is paused while its use is counted is not typed', async (s, { store }) => {
+  const real = store.used.bind(store);
+  store.used = async (...a) => {
+    const r = await real(...a);
+    await store.pause('mine');
+    return r;
+  };
+  const o = await s.act({ steps: [go('/plain'), pass] });
+  assert.match(o, /step 2 .*paused/, o);
+  assert.equal(await box(s), '');
+});
+for (const last of [sign, { do: 'press', name: 'Password', value: 'Enter' }])
+  trap(`H1: a login that is paused right after it was proven for the last time is not sent (${last.do})`, async (s, { store }) => {
+    assert.match(await s.act({ steps: [go('/plain'), user, pass] }), /#3 fill/);
+    const real = store.proven.bind(store);
+    let n = 0;
+    store.proven = async (...a) => {
+      const r = await real(...a);
+      n++;
+      fs.appendFileSync(store.file.replace('.json', '.paused'), 'mine\n', { mode: 0o600 });
+      return r;
+    };
+    const o = await s.act({ steps: [last] });
+    assert.ok(n > 0, 'it was proven again');
+    assert.match(o, /step 1 .*paused/, o);
+    assert.ok(!t.seen.some((x) => x.path === '/in'));
+  });
+
+// ----- what is for the user only -----
+trap('codes: with no seed saved, a code goes to the user, and one that the model gives is not typed', async (s, { asked }) => {
+  t.page('/code', '<form method=post action=/in><label>Code from the text message <input name=c autocomplete=one-time-code></label><button>Verify</button></form>');
+  const code = 'Code from the text message';
+  let o = await s.act({ steps: [go('/code'), fill(code, 'code')] });
+  assert.match(o, /holds no one-time code\. Ask the user to enter it/, o);
+  o = await s.act({ steps: [{ do: 'fill', name: code, value: '123456' }] });
+  assert.match(o, /does not type passwords or codes/, o);
+  assert.equal(await box(s, code), '');
+  assert.equal(asked.length, 0);
+}, { values: { username: TRAP.username, password: TRAP.password } });
+for (const name of ['Sign in with a passkey', 'Use a passkey', 'Continue with passkey', 'Use your security key'])
+  trap(`passkeys: "${name}" is for the user, also during an approved sign-in`, async (s) => {
+    t.page(
+      '/passkey',
+      `<form method=post action=/in><label>Username <input name=u autocomplete=username></label><label>Password <input name=p type=password></label>
+       <button type=button onclick="window.pressed=1">${name}</button><button>Sign in</button></form>`,
+    );
+    for (const steps of [[go('/passkey')], [user]]) {
+      await s.act({ steps });
+      const o = await s.act({ steps: [{ do: 'click', name }] });
+      assert.match(o, /for the user to do/, o);
+      assert.equal(await s.page.evaluate(() => window.pressed), undefined);
+    }
+  });
