@@ -5,11 +5,13 @@ export const SIGNIN =
 /** The button that sends a sign-in the user allowed with a saved login. Never one that opens an account or hands over to another provider. */
 export const SIGNIN_SEND = /^(sign ?in|log ?in)\b(?!.*\b(with|via|using)\b)/i,
   SIGNIN_NEXT = /^(continue|next|verify|submit|confirm)$/i;
-/** Made for a person with their own device in hand. */
-export const PASSKEY = /\b(pass ?-?keys?|security keys?|(face|touch) ?id|windows hello|fingerprint)\b/i;
+/** Made for a person with their own device in hand. The other words are also names of things that shops sell, so they count only as the whole
+ *  text of a button, or after a word for signing in. */
+export const PASSKEY =
+  /\bpass ?-?keys?\b|^((use|try|continue|sign ?-?in|log ?-?in|verify|unlock|confirm|authenticate|approve|pay)\b.{0,40}\b)?(security key|(face|touch) ?id|windows hello|fingerprint)$/i;
 /** A field for a code that was sent to the user, or that an app of theirs shows. Not a card's code: that has a rule of its own. */
 export const SENT_CODE =
-  /\b(otp|2fa|mfa|totp)\b|\b(one[- ]?time|verification|verify|authenticat\w*|two[- ](factor|step)|log ?-?in|sign ?-?in|sms|text message|\d[- ]digit)[ _-]?(security )?(pass)?(code|pin)\b|\bcode (from|in) (your|the) (app|text|sms|e-?mail|phone|authenticat\w*|message)|\bcode (we |that was |was )?(just )?(sent|texted|e-?mailed)\b/i;
+  /\b(otp|2fa|mfa|totp)\b|\bone[- ]?time[ _-]?pass(word|code)\b|\b(one[- ]?time|verification|verify|confirmation|authenticat\w*|two[- ](factor|step)|log ?-?in|sign ?-?in|sms|text message|\d[- ]digit|[5-9][- ]digit security)[ _-]?(pass)?(code|pin)\b|\b(verification|log ?-?in|sign ?-?in) security code\b|\bcode (from|in) (your|the) (app|text|sms|e-?mail|phone|authenticat\w*|message)|\bcode (we |that was |was )?(just )?(sent|texted|e-?mailed)\b/i;
 const RISKY =
   /\b(delete|remove|erase|destroy|send|pay|buy|order|place|bid|sell|trade|donate|deposit|withdraw|redeem|publish|post|submit|confirm|transfer|cancel (my|the|subscription|order|plan|account)|close (my|the|account)|unsubscribe|log ?out|sign ?out|invite|revoke|purchase|checkout|archive|save|approve|accept|reject|reset|disable|deactivate|terminate|deploy)\b/i;
 // Words that are also nouns ("Order history"), and controls that only change what a list shows ("Order by price", "Remove filter").

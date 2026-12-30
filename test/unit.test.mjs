@@ -8,6 +8,8 @@ import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import {
+  PASSKEY,
+  SENT_CODE,
   needsApproval,
   SIGNIN,
   sameSite,
@@ -1159,4 +1161,50 @@ test('a sign-in goes on only in the document that sending its own form led to', 
     for (const [m, e] of news) Next[m](page, e);
     assert.equal(n.led(now), want, what);
   }
+});
+test('rules: a passkey and a sent code are for the user, and ordinary shop words are not taken for them', () => {
+  for (const s of [
+    'Sign in with a passkey',
+    'Use your security key',
+    'Continue with Touch ID',
+    'Verify with Windows Hello',
+    'Pay with Face ID',
+    'Use fingerprint',
+    'Face ID',
+    'Try another way: security key',
+    'Passkeys',
+  ])
+    assert.match(s, PASSKEY);
+  for (const s of [
+    'Magic Keyboard with Touch ID',
+    'Security Key NFC by Example',
+    'Add Security Key NFC to cart',
+    'Fingerprint door lock',
+    'Continue shopping',
+  ])
+    assert.doesNotMatch(s, PASSKEY);
+  for (const s of [
+    'Verification code',
+    'Enter the 6-digit code',
+    '6-digit security code',
+    'One-time password',
+    'One-time passcode',
+    'OTP',
+    'SMS code',
+    'Confirmation code',
+    'Code from your authenticator app',
+    'Enter the code we sent you',
+  ])
+    assert.match(s, SENT_CODE);
+  for (const s of [
+    '3-digit security code',
+    'Security code',
+    'Discount code',
+    'Promo code',
+    'Postal code',
+    '5-digit zip code',
+    'Country code',
+    'Text message',
+  ])
+    assert.doesNotMatch(s, SENT_CODE);
 });

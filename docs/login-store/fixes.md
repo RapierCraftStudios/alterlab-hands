@@ -52,5 +52,5 @@ Tests are in `test/`. "Both ways" means that the suite also runs with its logins
 
 | Finding | Fix | Tests |
 |---|---|---|
-| Buttons such as "Use a passkey" could be clicked during an approved sign-in | They are for the user, always | `review-store-browser`, passkeys |
-| A code from the model could be typed into a field for a sent code, if the page did not mark the field | Such fields are for the user, unless a saved seed makes the code | `review-store-browser`, codes |
+| Buttons such as "Use a passkey" could be clicked during an approved sign-in | They are for the user, always | `review-store-browser`, passkeys; `unit`, the words |
+| A code from the model could be typed into a field for a sent code, if the page did not mark the field | Such fields are for the user, unless a saved seed makes the code. Both go by English words | `review-store-browser`, codes; `unit`, the words |
