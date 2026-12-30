@@ -2,7 +2,7 @@
 
 **Not released.** The store is off unless `HANDS_LOCAL_STORE=1` is set, and it must have an outside review first. Bitwarden stays the default. macOS and Linux only: on Windows the keychain library lets the key roam to other computers ([keyring-node #166](https://github.com/Brooooooklyn/keyring-node/issues/166)).
 
-The code is `src/store.mjs` (format and file), `src/device-key.mjs` (where keys live) and `src/keychain-helper.mjs` (one keychain call). Test values are in `test/vectors/login-store-v1.json`.
+The code is `src/store.mjs` (format and file), `src/store-lock.mjs` (one writer at a time, and which files are trusted), `src/device-key.mjs` (where keys live) and `src/keychain-helper.mjs` (one keychain call). None of the four is in the npm package, nor is the keychain library. `src/logins.mjs` loads them only when the store is switched on, and stops with an error if they are missing. What a review found, and where each point was fixed: [login-store/fixes.md](login-store/fixes.md). Test values are in `test/vectors/login-store-v1.json`.
 
 ## Commands
 
@@ -19,17 +19,25 @@ The code is `src/store.mjs` (format and file), `src/device-key.mjs` (where keys 
 | `hands login unlock local`, `hands login lock` | Opens it for 8 hours, or closes it |
 | `hands login pause NAME` | Stops its use. Exit code 1 if the pause is not in the proven file yet |
 
+`lock` ends with exit code 1 if the store is not closed, if a remainder of its key may be left in memory, or if the store opens with the system keychain, which Hands cannot lock.
+
+`confirm` shows every value of the entry whole. Signs that are not plain ASCII are shown as their number (`\u202e`), so that nothing can hide or look like something else.
+
+Making the store, adding, moving, confirming, pausing, resuming, removing, unlocking and locking are written to the receipts, also when they fail. No value is.
+
 All but `lock`, `pause` and `list` need a terminal. That is a hurdle, not a proof: a program running as the user can make a terminal of its own. None is offered to the AI tool.
 
 A random passphrase is written to the terminal itself (`/dev/tty`), never to the output. Its last 5 characters must be typed back before the store is made.
 
 ## Which logins count
 
-While there is a store, its proven file is the only list of logins that is used. A login whose values stay in Bitwarden or another place is an entry there with `refs`. Entries in `credentials.json` are shown as not confirmed and are refused until the user confirms them. This also holds when the store is switched off but its file is still there. If the file is missing or damaged, no login is used. All ways into Hands open the logins through `savedLogins()`.
+While there is a store, its proven file is the only list of logins that is used. A login whose values stay in Bitwarden or another place is an entry there with `refs`. Entries in `credentials.json` are shown as not confirmed and are refused until the user confirms them. This also holds when the store is switched off but its file is still there. If the file is missing or damaged, no login is used. That a folder has had a store is also noted outside it, in `~/.local/state/alterlab-hands/stores/`, before the store's file is written. So deleting the file does not bring the old list back, with the store switched on or off. All ways into Hands open the logins through `savedLogins()` in `src/logins.mjs`.
 
 ## Approvals
 
-An approval is for one login as it was proven: its id, version, site, rules, fields and references. The store is proven before the question, after it, and again when the use is counted. A new value, rule or login of the same name needs a new question. Any failure ends the approval.
+An approval is for one login as it was proven: its id, version, site, rules, fields and references. The store is proven before the question, after it, and again when the use is counted. A new value, rule or login of the same name needs a new question. So does a pause, also when it was lifted again. Any failure ends the approval.
+
+Proving takes the key, and so a moment. Right before a value is typed, or a button or Enter sends it, the file is read and proven once more without any wait. For this Hands keeps the file key, which opens no value, for up to 30 seconds after a full proof. If the store was locked or changed in between, nothing is typed.
 
 Questions of `hands mcp` go through the AI tool. Hands cannot see whether a person answered them. So it types a login from the store only if the user started it with `--trust-client yes`, or if a program that embeds Hands asks the person itself.
 
@@ -38,6 +46,7 @@ Questions of `hands mcp` go through the AI tool. Hands cannot see whether a pers
 - The field is looked at and written in a script world of Hands' own (`src/field.mjs`), not through Playwright's `fill`.
 - Refused: a frame of another or an unknown origin, and a form or button that sends to another origin or another window. The form is compared again after the question and right before the value is written.
 - From then on every request is checked before it is sent. One that carries the password or code to another origin is blocked. A script that sends it to another address of the same site needs a question that names the address.
+- Buttons for a passkey, a security key, a fingerprint or a face are for the user, also during an approved sign-in. So are fields for a code that was sent to them. Only a code that Hands makes from a saved seed is typed.
 - Refused while Playwright or Node writes a debug log (`DEBUG`, `PWDEBUG`, `NODE_DEBUG`).
 
 ## Keys
@@ -52,7 +61,7 @@ All keys are 32 bytes. `HKDF(k, p)` is HKDF-SHA256 with an empty salt and the in
 | items key | `HKDF(data key, "store-items")` |
 | file key | `HKDF(data key, "store-file")` |
 
-In `passphrase` mode the device key is in the file as `unlock.wrapped_device_key`, sealed with `HKDF(scrypt key, "passphrase-wrap")`. The scrypt settings are N=2^17, r=8, p=1 and a random 16-byte salt. The passphrase is NFKC-normalised first. A reader refuses N below 2^17 or above 2^20, and any other r or p.
+In `passphrase` mode the device key is in the file as `unlock.wrapped_device_key`, sealed with `HKDF(scrypt key, "passphrase-wrap")`. The scrypt settings are N=2^17, r=8, p=1 and a random 16-byte salt. The passphrase is NFKC-normalised first. A reader refuses every other setting before it starts to work, and works on one passphrase at a time. A chosen passphrase needs 16 characters, 8 of them different, counted after the normalisation.
 
 ## Sealing
 
@@ -76,11 +85,13 @@ A sealed text is `base64url(nonce ‖ ciphertext ‖ tag)`: AES-256-GCM, 12 rand
 
 `~/.hands/logins.json`, mode 0600. `mac` is HMAC-SHA256 with the file key, over the canonical JSON of everything else. Canonical JSON has sorted keys, no spaces, whole numbers only, and is UTF-8.
 
-A reader must refuse the file if its shape is wrong, the MAC does not match, it is a link, or another user owns it or can read it. It never repairs it.
+It is written as `JSON.stringify(data, null, 1)`, and a reader takes these bytes only. A member that is there twice, a number in another form, or an unknown member is refused, also under a right MAC. Dates are `YYYY-MM-DDTHH:MM:SS.sssZ`. Base64url has one spelling. The file has at most 8 MB. Adding stops at 95% of that, so that counting and pausing still fit.
+
+A reader must refuse the file if its form is wrong or the MAC does not match. It never repairs it. The same rules hold for `logins.json`, `logins.open` and `logins.paused`: an ordinary file with one name, owned by the user, readable by nobody else, not a link and not a pipe. The folder must belong to the user and must not be writable by others. Folders above it must belong to the user or root, and must not be writable by others unless they are like `/tmp` (sticky).
 
 Names, sites, rules and counters are readable without the key. They are proven only when a value is opened or the file is changed. A value is opened with the site and rules that the user's approval was about, not with those now in the file.
 
-Changes are made under a lock: read, prove, change, write a new file, flush, rename. `logins.paused` holds names that were paused while the store was locked. They count as paused at once, and go into the proven file at the next unlock or change. Until then somebody who can write to the folder can delete them, and Hands says so.
+Changes are made under a lock: read, prove, change, write a new file, flush, rename, flush the folder. The lock says which process holds it: its number, when it started, and on which start of which computer. It is taken over only if that process is certainly gone. If that cannot be told, for example from another container, Hands stops and names the file. If something fails after the rename, the new file is in place, and Hands says so. `logins.paused` holds names that were paused while the store was locked. They count as paused at once, and go into the proven file at the next unlock or change. Until then somebody who can write to the folder can delete them, and Hands says so.
 
 Moving, moving back and refreshing are one write of this one file. They change only the values and references of the very login that was looked at. Its rules, pause and count stay as they are at that moment.
 
@@ -88,10 +99,15 @@ Moving, moving back and refreshing are one write of this one file. They change o
 
 In `passphrase` and `both` mode, the wrapping key is kept for 8 hours: 8 bytes of end time (milliseconds, big-endian), 8 random bytes (`tag`), then the key XORed with 32 random bytes (`share`). `tag` and `share` are in `~/.hands/logins.open`. Both parts are needed. It goes into the kernel keyring, or else into `XDG_RUNTIME_DIR` if that is in memory and private. Otherwise unlocking fails. The masked key is never written to a disk by Hands.
 
-Locking replaces `logins.open` first, so what is left in memory opens nothing, even if it cannot be cleared or belongs to another session. Then it clears the memory and looks again. It reports a remainder, and fails if the file could not be replaced.
+Locking replaces `logins.open` first, so what is left in memory opens nothing, even if it cannot be cleared or belongs to another session. Then it clears the memory and looks again. `logins.open` lists, without saying where, each place a key was put since the computer started. A place that this process cannot see, such as another runtime folder, is reported as a remainder until it was looked at. Locking fails if the file could neither be replaced nor deleted.
 
 ## Known limits
 
+- H5 is about values in this store only. A login whose values stay in Bitwarden or another place still trusts the answer that the AI tool passes on.
+- A waiting pause can be deleted before the next unlock by somebody who can write to the folder. `pause` then has exit code 1.
+- The note outside the folder keeps a deleted store from being ignored. Somebody who can write to the whole home folder can delete both.
+- What is recognised as a passkey button or as a field for a sent code goes by its English name.
+- After the last proof the browser still needs a moment to do the typing or the click.
 - The check of requests finds the plain value and its usual forms (URL, form, JSON, HTML, Base64, hex). A script of the signed-in site itself can read the field and send it hashed, encrypted, in pieces, over WebRTC, or as a file-like body that Chrome does not show.
 - Two answers of an AI tool look the same to Hands, whoever gave them. `--trust-client yes` is the user's word for it.
 - Someone who kept a copy of `logins.open` and can read the kernel keyring can use a key that could not be cleared.

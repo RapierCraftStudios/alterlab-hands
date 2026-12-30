@@ -2,7 +2,8 @@
 
 ## Not released
 
-- A local login store for macOS and Linux, switched off until an outside review. See `docs/LOGIN-STORE.md`.
+- A local login store for macOS and Linux, switched off until an outside review, and not in the package. See `docs/LOGIN-STORE.md`.
+- Buttons for a passkey, a security key, a fingerprint or a face are for you, also during an approved sign-in. So are fields for a code that was sent to you.
 
 ## 0.1.0
 
