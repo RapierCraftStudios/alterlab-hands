@@ -38,7 +38,9 @@ async function made(o = {}) {
 const old = (home, l) =>
     fs.writeFileSync(
       path.join(home, 'credentials.json'),
-      JSON.stringify([{ name: 'mail', origin: O, sources: { password: { via: 'pass', ref: 'web/mail' } }, use_count: 0, paused: false, ...l }]),
+      JSON.stringify([
+        { name: 'mail', origin: O, sources: { password: { via: 'pass', ref: 'web/mail' } }, use_count: 0, paused: false, ...l },
+      ]),
     ),
   cli = (home, a, env = {}) =>
     spawnSync(process.execPath, [bin, ...a, '--home', home], {
@@ -473,7 +475,10 @@ T('M9: the package has neither the store nor its native library, and works witho
     r = spawnSync('npm', ['pack', '--offline', '--ignore-scripts', '--json', '--pack-destination', d], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   const [{ files, filename }] = JSON.parse(r.stdout);
-  assert.deepEqual(files.map((f) => f.path).filter((f) => /store|device-key|keychain-helper/i.test(f)), []);
+  assert.deepEqual(
+    files.map((f) => f.path).filter((f) => /store|device-key|keychain-helper/i.test(f)),
+    [],
+  );
   spawnSync('tar', ['xzf', path.join(d, filename), '-C', d]);
   fs.symlinkSync(path.resolve('node_modules'), path.join(d, 'node_modules'));
   const run = (env) =>
@@ -502,7 +507,10 @@ T('L2: the keychain program gets no more of the environment than it needs, and c
   const seen = String(await keychain('get', 'x', { helper: f }));
   assert.match(seen, /HOME/);
   assert.doesNotMatch(seen, /INVENTED_TOKEN|NODE_OPTIONS|HANDS_/);
-  fs.writeFileSync(f, 'const b = Buffer.alloc(65536, 120); const w = () => { while (process.stdout.write(b)); process.stdout.once("drain", w); }; w();');
+  fs.writeFileSync(
+    f,
+    'const b = Buffer.alloc(65536, 120); const w = () => { while (process.stdout.write(b)); process.stdout.once("drain", w); }; w();',
+  );
   const t = Date.now();
   await assert.rejects(keychain('get', 'x', { helper: f, timeout: 20000 }), /did not answer/);
   assert.ok(Date.now() - t < 8000);

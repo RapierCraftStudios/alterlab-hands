@@ -186,6 +186,34 @@ export function checkOrigin(o) {
   if (!o.startsWith('https:') && !local(o)) throw new Error('a saved login needs an https address');
   return o;
 }
+/** Outside the folder of the logins, so that somebody who can change that folder cannot take it back: there has been a login store here. */
+const markOf = (home) =>
+  path.join(
+    os.homedir(),
+    '.local',
+    'state',
+    'alterlab-hands',
+    'stores',
+    hash(fs.existsSync(home) ? fs.realpathSync(home) : path.resolve(home)),
+  );
+const there = (f) => {
+  try {
+    return !!fs.lstatSync(f, { throwIfNoEntry: false });
+  } catch {
+    return true; // not certain, so the old list does not count
+  }
+};
+export function enroll(home) {
+  const f = markOf(home);
+  fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(f, 'a', 0o600);
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+export const enrolled = (home) => there(path.join(home, 'logins.json')) || there(markOf(home));
 const keyOf = ({ use_count, paused, ...e }) => hash(JSON.stringify(e));
 export class Credentials {
   /** store: the local login store (see store.mjs), only when it is switched on. */
@@ -197,7 +225,7 @@ export class Credentials {
     this.store = store;
     this.storeProblem = '';
   }
-  /** Every login. Once there is a local store, its proven file is the only list that counts: an entry in the old list, which anyone who can
+  /** Every login. Once there is, or has been, a local store, its proven file is the only list that counts: an entry in the old list, which anyone who can
    *  write to this folder can change, is shown to the user as not confirmed and is never used. */
   list() {
     let mine = [];
@@ -207,7 +235,7 @@ export class Credentials {
     } catch (e) {
       this.storeProblem = e.message;
     }
-    const strict = !!this.store || fs.existsSync(path.join(this.home, 'logins.json'));
+    const strict = !!this.store || enrolled(this.home);
     return [
       ...mine,
       ...this.#others()
@@ -242,9 +270,14 @@ export class Credentials {
   }
   #write(l) {
     fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    const t = `${this.file}.${process.pid}`;
-    fs.writeFileSync(t, JSON.stringify(l, null, 1), { mode: 0o600 });
-    fs.renameSync(t, this.file);
+    const t = `${this.file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}`; // a new file, never one that is there already
+    try {
+      fs.writeFileSync(t, JSON.stringify(l, null, 1), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(t, this.file);
+    } catch (e) {
+      fs.rmSync(t, { force: true });
+      throw e;
+    }
   }
   #forget(name) {
     if (!this.#others().some((x) => x.name === name)) return;
@@ -311,6 +344,28 @@ export class Credentials {
   remove(name) {
     if (this.get(name).store) return this.store.remove(name).then(() => this.#forget(name));
     this.#forget(name);
+  }
+  /** An entry of the old list, for the user to look at: everything it says, whole and exact. A sign that cannot be seen, or that looks like
+   *  another, is written as its number. */
+  described(name) {
+    const e = this.get(name),
+      exact = (x) => JSON.stringify(x).replace(/[^\x20-\x7e]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    if (!NAME.test(e.name)) throw new Error('that is not the name of a login');
+    checkOrigin(e.origin);
+    const kinds = Object.entries(e.sources || {});
+    if (!kinds.length || kinds.some(([k]) => !KINDS.includes(k))) throw new Error(`a login holds: ${KINDS.join(', ')}`);
+    for (const [, s] of kinds) checkSource(`${s?.via}=${s?.ref}`);
+    if (e.use_limit != null && !(Number.isInteger(e.use_limit) && e.use_limit > 0)) throw new Error('its use limit is not a number');
+    if (e.valid_until != null && !(Date.parse(e.valid_until) > 0)) throw new Error('its end is not a date');
+    return [
+      `login: ${e.name}`,
+      `only for: ${exact(e.origin)}`,
+      e.ask_each_time === false ? 'used WITHOUT asking you' : 'asks you each time',
+      `uses: ${Number(e.use_count) || 0}${e.use_limit ? ` of ${e.use_limit}` : ', no limit'}`,
+      `until: ${e.valid_until ? new Date(Date.parse(e.valid_until)).toISOString() : 'no end'}`,
+      ...(e.paused ? ['paused'] : []),
+      ...kinds.map(([k, s]) => `${k} is read from: ${s.via} ${exact(s.ref)}`),
+    ];
   }
   /** An entry of the old list that the user has looked at (shown) goes into the proven file. */
   async confirm(name, shown) {
@@ -391,6 +446,12 @@ export class Credentials {
     const e = this.usable(name, origin, o);
     if (e.store) return this.store.proven(name).then((x) => this.#fit(x, origin, o));
     return { ...e, key: keyOf(e) };
+  }
+  /** The same as `prove` with no wait, for the last look before a value is typed or sent. A login of the store must have been proven just
+   *  before. */
+  again(name, origin, o) {
+    const e = this.usable(name, origin, o);
+    return e.store ? this.#fit(this.store.again(name), origin, o) : { ...e, key: keyOf(e) };
   }
   /** Counts one use. key: only if it is still the login that was approved. */
   used(name, key) {

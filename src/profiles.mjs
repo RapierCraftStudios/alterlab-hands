@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { Stop, oneLine, originOf, sleep, sq } from './util.mjs';
 import { Hatch } from './cdp.mjs';
 import { Session } from './session.mjs';
-import { savedLogins } from './store.mjs';
+import { savedLogins } from './logins.mjs';
 import { Payments } from './payments.mjs';
 import { replay } from './tasks.mjs';
 const dir = (home, n) => {
@@ -211,7 +211,7 @@ export async function runInProfile({ home, profile, task, inputs, approver, rece
       account: p.name,
       sites: p.sites,
       links: p.links,
-      credentials: savedLogins(home),
+      credentials: await savedLogins(home),
       vouched,
       payments: new Payments(home),
       replaying: true,

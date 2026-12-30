@@ -10,13 +10,12 @@ import { Session } from '../src/session.mjs';
 import { installManifest, loadManifests, validate, Manifest } from '../src/manifest.mjs';
 import { addProfile, batch, checkAccount, getProfile, launch, listProfiles, lockProfile, openForUser } from '../src/profiles.mjs';
 import { HOURS, bitwardenFields, bitwardenItem, dropSession, keepSession, storeCommand } from '../src/credentials.mjs';
-import { LoginStore, newPassphrase, savedLogins, storeOn } from '../src/store.mjs';
+import { savedLogins, storeKit } from '../src/logins.mjs';
 import { Payments } from '../src/payments.mjs';
-import { UNLOCK_HOURS } from '../src/device-key.mjs';
 import { spawnSync } from 'node:child_process';
 import { handover, replay } from '../src/tasks.mjs';
 import { serve } from '../src/server.mjs';
-import { oneLine, plain, runId } from '../src/util.mjs';
+import { oneLine, runId } from '../src/util.mjs';
 const argv = process.argv.slice(2),
   opts = {},
   pos = [];
@@ -35,8 +34,24 @@ function die(m, code = 2) {
   console.error(m);
   process.exit(code);
 }
-const store = storeOn() ? new LoginStore(home) : null, // the local login store: not released, so not in the help either
+const kit = await storeKit().catch((e) => die(oneLine(e), 1)), // the local login store: not released, so not in the help either
+  store = kit && new kit.LoginStore(home),
   logins = () => savedLogins(home, store);
+/** What was done to the login store goes into the record, also when it failed. Never a value. */
+function noted(target, done = true) {
+  new Receipts(home, runId()).add({ do: 'login store', target, changed: done, done, approval: 'by the user, at the command line' });
+}
+async function noting(target, f) {
+  let r;
+  try {
+    r = await f();
+  } catch (e) {
+    noted(target, false);
+    throw e;
+  }
+  noted(target);
+  return r;
+}
 const HELP = `hands mcp --profile NAME | --cdp URL        MCP server for your AI tool: observe, act, save, run
 hands run TASK --profile NAME | --cdp URL [--input k=v]   rerun a saved task, no model
 hands batch FILE.json [--parallel 3]        [{"profile","task","inputs"}, ...]
@@ -138,7 +153,7 @@ async function target() {
     receipts = new Receipts(home, runId()),
     approver = new Approver(ask),
     base = { approver, receipts, manifests },
-    safe = { credentials: logins(), payments: new Payments(home) };
+    safe = { credentials: await logins(), payments: new Payments(home) };
   if (!opt('profile'))
     return {
       base,
@@ -220,7 +235,7 @@ try {
     if (a1 === 'add') console.log('Saved to ' + installManifest(home, m));
   } else if (cmd === 'site' && a1 === 'list') for (const m of loadManifests(home)) console.log(`${m.site}\t${m.summary()}`);
   else if (cmd === 'login' && a1 === 'list')
-    for (const c of logins().list())
+    for (const c of (await logins()).list())
       console.log(
         `${c.name}\t${c.origin}\t${Object.keys(c.sources).join(', ')}\t${c.confirmed === false ? `not confirmed: look at it with hands login confirm ${c.name}` : c.paused ? 'paused' : c.ask_each_time ? 'asks each time' : 'does not ask'}\tused ${c.use_count}${c.use_limit ? ` of ${c.use_limit}` : ''}`,
       );
@@ -230,7 +245,10 @@ try {
         `${c.name}\tending ${c.last4}\t${c.per_payment / 100} per payment, ${c.per_day / 100} per day ${c.currency}\t${c.merchants.join(' ')}`,
       );
   else if (cmd === 'login' && a1 === 'pause' && a2) {
-    const r = await logins().pause(a2);
+    const cr = await logins(),
+      kept = cr.get(a2).store,
+      r = await cr.pause(a2);
+    if (kept) noted(`pause ${a2}${r.final ? '' : ', not final'}`, r.final);
     if (!r.final)
       die(`Paused for now, but this is not final: ${r.why}. Until then it stands only in a small file that a program could delete.`, 1);
     console.log('Paused.');
@@ -241,12 +259,24 @@ try {
     try {
       if (store) {
         const clear = await store.lock();
-        if (store.exists()) said.push('the login store is locked');
-        if (!clear) said.push('a remainder of its key may stay in memory until you restart, but it opens nothing any more');
+        if (clear === null) {
+          bad = 1;
+          said.push('the login store is NOT locked: it opens with your system keychain. Lock that, or sign out of this computer');
+        } else if (store.exists()) {
+          said.push('the login store is locked');
+          noted('lock');
+        }
+        if (clear === false) {
+          bad = 1;
+          said.push('a remainder of its key may stay in memory until you restart. It opens nothing without the part that was deleted');
+        }
       }
     } catch (e) {
       bad = 1;
-      said.push(`the login store is NOT locked: ${oneLine(e)}`);
+      said.push(`the login store may NOT be locked: ${oneLine(e)}`);
+      try {
+        noted('lock', false);
+      } catch {}
     }
     dropSession(home);
     const r = spawnSync('bw', ['lock'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 15000 });
@@ -262,8 +292,9 @@ try {
     if (!process.stdin.isTTY) die('Only a person can do this, in a terminal.');
     if (!needStore().exists()) die('There is no login store yet. Make one with: hands login store keychain', 1);
     if (!store.needsPassphrase()) die('Your system keychain opens this login store. There is nothing to unlock.', 0);
-    await store.unlock(await hidden('Passphrase of the login store: '));
-    console.log(`Unlocked for Hands for ${UNLOCK_HOURS} hours. To close it sooner: hands login lock`);
+    const phrase = await hidden('Passphrase of the login store: ');
+    await noting('unlock', () => store.unlock(phrase));
+    console.log(`Unlocked for Hands for ${kit.UNLOCK_HOURS} hours. To close it sooner: hands login lock`);
   } else if (cmd === 'login' && a1 === 'unlock') {
     if (!process.stdin.isTTY) die('Only a person can do this, in a terminal.');
     const r = spawnSync('bw', ['unlock', '--raw'], { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8' });
@@ -273,7 +304,7 @@ try {
     console.log(`Unlocked for Hands for ${HOURS} hours. To close it sooner: hands login lock`);
   } else if (['login', 'card'].includes(cmd) && a2) {
     if (!process.stdin.isTTY) die('Only a person can change this, in a terminal.');
-    const cr = logins();
+    const cr = await logins();
     if (cmd === 'card' && a1 === 'add') {
       new Payments(home).add({
         name: a2,
@@ -290,13 +321,16 @@ try {
       if (['passphrase', 'both'].includes(a2)) {
         phrase = await hidden('Choose a passphrase of 16 characters or more, or press Enter for a random one: ');
         if (!phrase) {
-          phrase = newPassphrase();
+          phrase = kit.newPassphrase();
           onTerminal(`\nYour passphrase, shown only now: ${phrase}\nWrite it down before you go on.\n`);
           if ((await hidden('Its last 5 characters, to be sure you have it (not shown): ')).trim() !== phrase.slice(-5))
             die('Not the same. Nothing was made.', 1);
-        } else if ((await hidden('Once more: ')) !== phrase) die('Not the same. Nothing was made.', 1);
+        } else {
+          phrase = kit.checkPassphrase(phrase);
+          if ((await hidden('Once more: ')).normalize('NFKC') !== phrase) die('Not the same. Nothing was made.', 1);
+        }
       }
-      await store.create(a2, phrase);
+      await noting(`made, opened with: ${a2}`, () => store.create(a2, phrase));
       console.log(
         `Made. ${a2 === 'keychain' ? 'Your system keychain holds its key.' : 'Open it with: hands login unlock local'}\nIf ${a2 === 'passphrase' ? 'the passphrase' : a2 === 'both' ? 'the passphrase or the keychain entry' : 'the keychain entry'} is lost, the logins cannot be recovered: keep them in your password manager too.`,
       );
@@ -304,7 +338,7 @@ try {
       needStore();
       const e = cr.get(a2);
       if (opt('to') === 'previous') {
-        await cr.moveBack(a2);
+        await noting(`move ${a2} back`, () => cr.moveBack(a2));
         console.log('Moved back. Hands reads it from its first place again.');
       } else {
         if (e.confirmed === false) die(`First look at it with: hands login confirm ${a2}`, 1);
@@ -316,14 +350,14 @@ try {
           (await ask(
             'Copy the seed of the one-time codes too? Then one break of this file gives both. If not, you type the codes yourself.',
           ));
-        const got = await cr.moveToStore(a2, { seed, key: e.key });
+        const got = await noting(`move ${a2} in`, () => cr.moveToStore(a2, { seed, key: e.key }));
         console.log(
           `Moved: ${got.map((k) => k.replace('totp_seed', 'one-time code seed')).join(', ')}. The original was not changed.\nAfter a password change: hands login refresh ${a2}`,
         );
       }
     } else if (cmd === 'login' && a1 === 'refresh') {
       needStore();
-      await cr.refresh(a2);
+      await noting(`refresh ${a2}`, () => cr.refresh(a2));
       console.log('Read again and saved.');
     } else if (cmd === 'login' && a1 === 'add' && opt('to') === 'local') {
       needStore();
@@ -333,15 +367,17 @@ try {
         password: await hidden('Password (not shown): '),
         totp_seed: await hidden('Seed of the one-time codes (not shown, Enter for none): '),
       };
-      await store.put(
-        {
-          name: a2,
-          origin: opt('site', ''),
-          ask_each_time: opt('ask') !== 'never',
-          use_limit: opt('uses') ? Number(opt('uses')) : undefined,
-          valid_until: opt('until'),
-        },
-        Object.fromEntries(Object.entries(v).filter(([, x]) => x)),
+      await noting(`add ${a2}`, () =>
+        store.put(
+          {
+            name: a2,
+            origin: opt('site', ''),
+            ask_each_time: opt('ask') !== 'never',
+            use_limit: opt('uses') ? Number(opt('uses')) : undefined,
+            valid_until: opt('until'),
+          },
+          Object.fromEntries(Object.entries(v).filter(([, x]) => x)),
+        ),
       );
       console.log(`Added for ${opt('site')} only.`);
     } else if (cmd === 'login' && a1 === 'add') {
@@ -356,7 +392,8 @@ try {
         }
         for (const k of Object.keys(bitwardenFields(it, opt('site', '')))) sources[k] = `bitwarden=${it.id}`;
       }
-      await cr.add({
+      const add = (x) => (store ? noting(`add ${a2}, read from elsewhere`, () => cr.add(x)) : cr.add(x));
+      await add({
         name: a2,
         origin: opt('site', ''),
         sources,
@@ -378,19 +415,18 @@ try {
       needStore();
       const e = cr.get(a2);
       if (e.confirmed !== false) die('It is confirmed already.', 0);
-      console.log(
-        `${a2}, for ${plain(e.origin, 200)} only. ${e.ask_each_time === false ? 'Used WITHOUT asking you' : 'Asks you each time'}${e.use_limit ? `, ${Number(e.use_limit)} uses at most` : ''}${e.valid_until ? `, until ${plain(e.valid_until)}` : ''}. It is read from:`,
-      );
-      for (const [k, s] of Object.entries(e.sources)) console.log(`  ${plain(k)}: ${plain(s.via)} ${plain(s.ref, 300)}`);
+      console.log(cr.described(a2).join('\n'));
       if (!(await ask('Did you set it up like this, and is it right?'))) die('Not confirmed. It will not be used.', 1);
-      await cr.confirm(a2, e);
+      await noting(`confirm ${a2}`, () => cr.confirm(a2, e));
       console.log('Confirmed.');
     } else if (cmd === 'login' && a1 === 'resume') {
-      await cr.resume(a2);
+      if (cr.get(a2).store) await noting(`resume ${a2}`, () => cr.resume(a2));
+      else await cr.resume(a2);
       console.log('Resumed.');
     } else if (cmd === 'login' && a1 === 'remove') {
-      const local = cr.get(a2).local;
-      await cr.remove(a2);
+      const { local, store: kept } = cr.get(a2);
+      if (kept) await noting(`remove ${a2}`, () => cr.remove(a2));
+      else await cr.remove(a2);
       console.log(
         local ? 'Deleted from the login store.' : 'Removed from Hands. The secret itself is still in your keychain or password manager.',
       );

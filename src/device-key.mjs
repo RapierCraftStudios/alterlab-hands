@@ -4,9 +4,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readOwn } from './store-lock.mjs';
+import { hash } from './util.mjs';
 export const SERVICE = 'alterlab-hands';
 export const EXIT = { failed: 1, none: 3, locked: 4, missing: 5, library: 6 };
 export const UNLOCK_HOURS = 8;
+/** What the keychain program may see of the environment: where the user's keychain is, and no more. */
+const NEEDS = [
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'TMPDIR',
+    'DISPLAY',
+    'WAYLAND_DISPLAY',
+    'XAUTHORITY',
+    'XDG_RUNTIME_DIR',
+    'DBUS_SESSION_BUS_ADDRESS',
+    'SystemRoot',
+  ],
+  LONGEST = 1024; // the longest key is 48 bytes
 const HELPER = fileURLToPath(new URL('./keychain-helper.mjs', import.meta.url)),
   TMPFS = [0x01021994, 0x858458f6]; // tmpfs, ramfs
 const WHY = {
@@ -23,15 +41,25 @@ export class KeychainError extends Error {
 /** Resolves to a Buffer, null when there is no such entry, or true after a write. Throws a KeychainError. */
 export function keychain(op, account, { store = 'default', secret, timeout = 60000, helper = HELPER } = {}) {
   return new Promise((ok, no) => {
-    const p = spawn(process.execPath, [helper, op, store, account], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }),
+    const p = spawn(process.execPath, [helper, op, store, account], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        env: Object.fromEntries(NEEDS.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])),
+      }),
       out = [];
-    let late = false;
+    let late = false,
+      size = 0;
     const t = setTimeout(() => {
       late = true;
       p.kill('SIGKILL');
     }, timeout);
     p.stdin.on('error', () => {});
-    p.stdout.on('data', (b) => out.push(b));
+    p.stdout.on('data', (b) => {
+      if ((size += b.length) <= LONGEST) return out.push(b);
+      b.fill(0);
+      late = true;
+      p.kill('SIGKILL');
+    });
     p.on('error', () => {
       clearTimeout(t);
       no(new KeychainError(EXIT.failed));
@@ -65,6 +93,7 @@ export function memoryFolder(dir = process.env.XDG_RUNTIME_DIR) {
     return '';
   }
 }
+const place = (d) => 'folder-' + hash(d).slice(0, 32);
 export class UnlockedKey {
   constructor({ now = Date.now, call = keychain, folder = memoryFolder } = {}) {
     this.now = now;
@@ -76,6 +105,11 @@ export class UnlockedKey {
     return d && path.join(d, `hands-logins-${id}`);
   }
   #kernel = (op, id, secret) => this.call(op, `unlocked-${id}`, { store: 'keyutils', secret, timeout: 10000 });
+  /** The places this process would use: the kernel, and its own folder in memory by a name that does not say which. */
+  places() {
+    const d = this.folder();
+    return ['kernel', ...(d ? [place(d)] : [])];
+  }
   /** Resolves to where it is kept. */
   async keep(id, key) {
     if (process.platform !== 'linux') throw new Error('a passphrase is supported only on Linux for now');
@@ -105,10 +139,7 @@ export class UnlockedKey {
   async get(id, tag) {
     if (process.platform !== 'linux') return null;
     const f = this.#file(id);
-    for (const from of [
-      () => f && fs.readFileSync(f, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }),
-      () => this.#kernel('get', id),
-    ]) {
+    for (const from of [() => f && readOwn(f, LONGEST), () => this.#kernel('get', id)]) {
       let v = null;
       try {
         v = await from();
@@ -126,26 +157,24 @@ export class UnlockedKey {
     }
     return null;
   }
-  /** true: looked, and it is gone. where: the place it was kept in, if known. */
-  async drop(id, where) {
-    let clear = true;
-    const f = this.#file(id);
-    try {
-      if (f) fs.rmSync(f, { force: true });
-      else if (where === 'folder') clear = false; // in the folder of another session
-    } catch {
-      clear = false;
-    }
-    if (process.platform !== 'linux') return clear;
-    await this.#kernel('delete', id).catch(() => {});
-    if (where !== 'folder')
+  /** Clears it. Resolves to the places (see `places`) where it was looked for afterwards, and is gone. */
+  async drop(id) {
+    const done = [],
+      d = this.folder();
+    if (d)
       try {
-        const left = await this.#kernel('get', id);
-        if (left) clear = false;
-        left?.fill?.(0);
-      } catch {
-        clear = false;
-      }
-    return clear;
+        fs.rmSync(this.#file(id), { force: true });
+        done.push(place(d));
+      } catch {}
+    if (process.platform !== 'linux') return [...done, 'kernel'];
+    await this.#kernel('delete', id).catch(() => {});
+    try {
+      const left = await this.#kernel('get', id);
+      if (!left) done.push('kernel');
+      left?.fill?.(0);
+    } catch (e) {
+      if ([EXIT.missing, EXIT.library].includes(e.code)) done.push('kernel'); // there is no such place here
+    }
+    return done;
   }
 }

@@ -11,6 +11,8 @@ import { BINDING, KEY, answer, hook, release } from './sockets.mjs';
 import { Payments, cents as toCents, money, show } from './payments.mjs';
 import { REDACTED, Redactor } from './redact.mjs';
 import {
+  PASSKEY,
+  SENT_CODE,
   SIGNIN,
   SIGNIN_NEXT,
   SIGNIN_SEND,
@@ -1160,6 +1162,12 @@ export class Session {
     if (why) no(why);
     // What is left between this and the click is one more look at the form, which takes a moment, and what is read here without waiting.
     await this.secure(sg.page);
+    const asked = [sg.name, sg.origin, { counted: true }];
+    try {
+      await this.credentials.prove(...asked); // a login of the store is proven with its key, which takes a moment too
+    } catch (x) {
+      no(x instanceof Stop ? x.message : `stopped: ${oneLine(x)}, so the login was not sent. Ask the user.`);
+    }
     if (!/^(form|loose|yes)$/.test(await (button ? sg.el.button(button) : sg.el.enter()).catch(() => '')))
       no('stopped: the page changed its form after the login was typed, so it was not sent. Look at the page again.');
     const r = recording();
@@ -1168,9 +1176,9 @@ export class Session {
       no('stopped: the approval to sign in has ended, so the login was not sent. Ask the user again.');
     let e;
     try {
-      e = await this.credentials.prove(sg.name, sg.origin, { counted: true });
+      e = this.credentials.again(...asked);
     } catch (x) {
-      no(x.message);
+      no(x instanceof Stop ? x.message : `stopped: ${oneLine(x)}, so the login was not sent. Ask the user.`);
     }
     if (e.key !== sg.key) no('stopped: the saved login was changed meanwhile, so it was not sent. Ask the user.');
   }
@@ -1293,20 +1301,35 @@ export class Session {
       h = await loc.elementHandle({ timeout: 5000 }),
       reason = (x, did) =>
         x instanceof Stop ? x.message : `stopped: the saved login "${name}" could not be ${did}: ${oneLine(x)}. Ask the user.`,
-      login = async () => {
+      quiet = () => {
         const r = recording();
         if (r) no(`stopped: ${r}, and that would hold the saved login. Switch it off, then try again.`);
+      },
+      counted = () => ({ counted: g ? g.counted : goes(this.signin) && this.signin.counted }),
+      login = async () => {
+        quiet();
         let e;
         try {
-          e = await this.credentials.prove(name, here, { counted: g ? g.counted : goes(this.signin) && this.signin.counted });
+          e = await this.credentials.prove(name, here, counted());
+          this.credentials.holds(e, field); // before the user is asked for something that cannot be done
         } catch (x) {
           no(reason(x, 'used'));
         }
+        quiet();
         if (e.local && !this.vouched)
           no(
             'stopped: a login from the login store is typed only when the user can be asked for certain. If this AI tool shows the questions of Hands to the user and never answers them itself, the user can say so by starting Hands with --trust-client yes.',
           );
         return e;
+      },
+      // The login as it is at this moment, with no wait: right after `login`, or after its use was counted.
+      last = () => {
+        quiet();
+        try {
+          return this.credentials.again(name, here, counted());
+        } catch (x) {
+          no(reason(x, 'used'));
+        }
       },
       // The login is read again at the very end: checking the field takes time, and it may have been changed in between.
       check = async (pin) => {
@@ -1325,7 +1348,7 @@ export class Session {
           why = this.judge(i, { name, origin: e.origin, field }, t);
         if (why) no(why);
         if (!pin && !i.same) no('stopped: the page changed its form meanwhile, so nothing was typed. Look at the page again.');
-        return login();
+        return last();
       };
     if (this.signin) await this.arrived(this.signin);
     const e = await check(true);
@@ -1394,13 +1417,15 @@ export class Session {
     this.signin = Object.assign(g, { el, fresh: true, page, at: spot(page), sent: false, went: false, near: false, next: null });
     let ok = false;
     try {
-      if (Date.now() > g.until) no('stopped: the approval has run out. Ask the user again.');
-      same(await login()); // nothing happens between this and the writing, which compares the form in the same breath
+      same(await login());
       if (!g.counted) await this.credentials.used(name, e.key); // a sign-in counts from its first field on, not before
       g.counted = true;
+      alive();
+      if (Date.now() > g.until) no('stopped: the approval has run out. Ask the user again.');
+      same(last()); // nothing happens between this and the writing, which compares the form in the same breath
       ok = await el.write(v.typed);
     } catch (x) {
-      if (!g.counted || x instanceof Stop) no(x.message);
+      if (!g.counted || x instanceof Stop) no(reason(x, 'used'));
     } finally {
       v = null; // no error from here is passed on: it could repeat the value
     }
@@ -1665,6 +1690,8 @@ export class Session {
       lead = () => leading && this.leads(sg, next),
       led = () => leading && (sg.busy = false);
     if (sg && k !== 'wait') sg.fresh = false;
+    if (['click', 'press'].includes(k) && t && PASSKEY.test(t.own))
+      throw new Stop('stopped: a passkey, a security key or a fingerprint is for the user to do in the browser.');
     if (k === 'click' && !sends && SIGNIN.test(t.own))
       throw new Stop('stopped: signing in or creating an account is for the user to do in the browser.');
     const mark = async () =>
@@ -1688,7 +1715,22 @@ export class Session {
     }
     if (
       k === 'fill' &&
-      (t.closed ? t.secret : await loc.evaluate((e) => e.type === 'password' || /password|one-time-code/.test(e.autocomplete || '')))
+      (SENT_CODE.test(t.own || '') ||
+        (t.closed
+          ? t.secret
+          : SENT_CODE.test(
+              await loc.evaluate((e) =>
+                e.type === 'password' || /password|one-time-code/.test(e.autocomplete || '')
+                  ? 'otp'
+                  : [e.name, e.id, e.placeholder]
+                      .map((x) =>
+                        String(x || '')
+                          .replace(/([a-z])([A-Z])/g, '$1 $2')
+                          .replace(/_/g, ' '),
+                      )
+                      .join(' | '),
+              ),
+            )))
     )
       throw new Stop(
         'stopped: Hands does not type passwords or codes that it is given. Ask the user to sign in' +

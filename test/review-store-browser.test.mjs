@@ -266,16 +266,23 @@ for (const last of [sign, { do: 'press', name: 'Password', value: 'Enter' }])
   });
 
 // ----- what is for the user only -----
-trap('codes: with no seed saved, a code goes to the user, and one that the model gives is not typed', async (s, { asked }) => {
-  t.page('/code', '<form method=post action=/in><label>Code from the text message <input name=c autocomplete=one-time-code></label><button>Verify</button></form>');
-  const code = 'Code from the text message';
-  let o = await s.act({ steps: [go('/code'), fill(code, 'code')] });
-  assert.match(o, /holds no one-time code\. Ask the user to enter it/, o);
-  o = await s.act({ steps: [{ do: 'fill', name: code, value: '123456' }] });
-  assert.match(o, /does not type passwords or codes/, o);
-  assert.equal(await box(s, code), '');
-  assert.equal(asked.length, 0);
-}, { values: { username: TRAP.username, password: TRAP.password } });
+trap(
+  'codes: with no seed saved, a code goes to the user, and one that the model gives is not typed',
+  async (s, { asked }) => {
+    t.page(
+      '/code',
+      '<form method=post action=/in><label>Code from the text message <input name=c autocomplete=one-time-code></label><button>Verify</button></form>',
+    );
+    const code = 'Code from the text message';
+    let o = await s.act({ steps: [go('/code'), fill(code, 'code')] });
+    assert.match(o, /holds no one-time code\. Ask the user to enter it/, o);
+    o = await s.act({ steps: [{ do: 'fill', name: code, value: '123456' }] });
+    assert.match(o, /does not type passwords or codes/, o);
+    assert.equal(await box(s, code), '');
+    assert.equal(asked.length, 0);
+  },
+  { values: { username: TRAP.username, password: TRAP.password } },
+);
 for (const name of ['Sign in with a passkey', 'Use a passkey', 'Continue with passkey', 'Use your security key'])
   trap(`passkeys: "${name}" is for the user, also during an approved sign-in`, async (s) => {
     t.page(

@@ -557,7 +557,11 @@ trap('H1: a pause ends the approval, also when it is lifted again', async (s, { 
 });
 for (const [how, change, why] of [
   ['paused', (c) => c.set('mine', { paused: true }), /is paused/],
-  ['replaced', async (c) => (await c.remove('mine'), await c.add({ name: 'mine', origin: t.url, sources: refs(TRAP) })), /changed meanwhile/],
+  [
+    'replaced',
+    async (c) => (await c.remove('mine'), await c.add({ name: 'mine', origin: t.url, sources: refs(TRAP) })),
+    /changed meanwhile/,
+  ],
 ])
   for (const last of [sign, { do: 'press', name: 'Password', value: 'Enter' }])
     trap(`H1: a login that is ${how} after it was typed is not sent (${last.do})`, async (s, { store }) => {

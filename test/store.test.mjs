@@ -16,6 +16,7 @@ const skip = process.platform === 'win32',
   SEED = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
   V = { username: 'invented-user', password: 'invented Pass"word/42&é', totp_seed: SEED },
   PHRASE = 'an invented phrase for tests';
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hands-home-')); // what Hands keeps outside its folder goes here
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hands-st-'));
 const T = (n, f, ...rest) => {
   assert.ok(typeof f === 'function' && !rest.length, n);
@@ -51,7 +52,7 @@ async function made(o = {}, extra = {}) {
     keys,
     s,
     raw: () => JSON.parse(fs.readFileSync(s.file, 'utf8')),
-    edit: (d) => fs.writeFileSync(s.file, JSON.stringify(d)),
+    edit: (d) => fs.writeFileSync(s.file, JSON.stringify(d, null, 1)),
   };
 }
 const CHANGED = /changed outside Hands/;
@@ -335,7 +336,7 @@ T('store: weak or huge passphrase settings in the file are refused', async () =>
   await s.create('passphrase', PHRASE);
   const good = JSON.parse(fs.readFileSync(s.file, 'utf8'));
   for (const k of [{ N: 1024 }, { N: 2 ** 30 }, { N: 131073 }, { r: 1 }, { p: 1000 }, { name: 'pbkdf2' }, { salt: 'AA' }]) {
-    fs.writeFileSync(s.file, JSON.stringify({ ...good, unlock: { ...good.unlock, kdf: { ...good.unlock.kdf, ...k } } }));
+    fs.writeFileSync(s.file, JSON.stringify({ ...good, unlock: { ...good.unlock, kdf: { ...good.unlock.kdf, ...k } } }, null, 1));
     await assert.rejects(s.unlock(PHRASE), CHANGED);
   }
 });
@@ -382,7 +383,8 @@ T('store: with no memory-only place it stays locked and writes nothing', async (
   });
   await s.create('passphrase', PHRASE);
   await assert.rejects(s.unlock(PHRASE), /no memory-only place/);
-  assert.deepEqual(fs.readdirSync(s.home), ['logins.json']);
+  assert.deepEqual(fs.readdirSync(s.home), ['logins.json', 'logins.open']);
+  assert.doesNotMatch(fs.readFileSync(path.join(s.home, 'logins.open'), 'utf8'), /share|tag/, 'it only says that the store is closed');
 });
 T('keychain call: one that never answers is ended', async () => {
   const f = path.join(tmp(), 'stuck.mjs');

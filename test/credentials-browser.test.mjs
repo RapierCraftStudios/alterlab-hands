@@ -232,7 +232,7 @@ T('login store: signs in with password and code, one question, no value anywhere
     const d = JSON.parse(fs.readFileSync(store.file, 'utf8')),
       n = asked.length;
     d.logins[0].ask_each_time = false; // "do not ask", written into the file by someone else
-    fs.writeFileSync(store.file, JSON.stringify(d));
+    fs.writeFileSync(store.file, JSON.stringify(d, null, 1));
     s.signin = null;
     o = await s.act({ steps: [go('/login'), f('Password', 'password')] });
     assert.match(o, /changed outside Hands/);

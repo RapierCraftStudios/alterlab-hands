@@ -17,6 +17,7 @@ const O = 'https://shop.example',
   linux = process.platform === 'linux',
   bin = path.resolve('bin/hands.mjs'),
   tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hands-rv-'));
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hands-home-')); // what Hands keeps outside its folder goes here
 function T(n, f) {
   assert.equal(typeof f, 'function', n);
   test(n, { skip: process.platform === 'win32', timeout: 120000 }, f);

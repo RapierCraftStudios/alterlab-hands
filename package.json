@@ -31,18 +31,22 @@
   "files": [
     "bin",
     "src",
+    "!src/store.mjs",
+    "!src/store-lock.mjs",
+    "!src/device-key.mjs",
+    "!src/keychain-helper.mjs",
     "NOTICE",
     "CHANGELOG.md"
   ],
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/credentials.test.mjs test/review.test.mjs test/store.test.mjs test/review-store.test.mjs",
+    "test": "node --test test/unit.test.mjs test/credentials.test.mjs test/review.test.mjs test/store.test.mjs test/review-store.test.mjs test/store-recheck.test.mjs",
     "test:browser": "node --test --test-concurrency=1 test/browser.test.mjs test/examples.test.mjs test/credentials-browser.test.mjs test/review-browser.test.mjs test/acceptance.test.mjs test/review-store-browser.test.mjs test/buttons.test.mjs",
     "examples": "node examples/run.mjs"
   },
   "dependencies": {
     "playwright-core": "1.66.1"
   },
-  "optionalDependencies": {
+  "devDependencies": {
     "@napi-rs/keyring": "2.1.3"
   }
 }
