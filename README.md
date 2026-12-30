@@ -58,6 +58,8 @@ hands login add shop --site https://shop.example --item "My shop"
 
 Hands stores where a secret is kept, never the secret. Bitwarden is the default. The item in Bitwarden must list the site's address, or Hands refuses to use it. Items that ask for the master password again are left to you.
 
+A local login store is being built, but it is not released and is switched off: see [docs/LOGIN-STORE.md](docs/LOGIN-STORE.md).
+
 Without Bitwarden, use the system keychain (macOS, Linux): `--username keychain --password keychain --code keychain`. 1Password (`op=...`) and `pass` (`pass=...`) are supported too. These are [untested](#what-is-untested).
 
 - Your AI tool sees only the name `shop`. The value goes from Bitwarden to the page.

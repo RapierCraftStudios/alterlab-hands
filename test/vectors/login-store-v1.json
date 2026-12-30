@@ -1,0 +1,53 @@
+{
+ "about": "Invented keys and logins. See docs/LOGIN-STORE.md.",
+ "device_key": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+ "wrap_key": "daacffcb51726bf0345a42785069b897d5fba6e1972304591303adb80233146b",
+ "data_key": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+ "items_key": "4f9a972fa80dbe1d755eed2085bece9aa54257ad6ac4c617215b47efdfac693b",
+ "file_key": "1dbee891c40feab423ec5c69a298f063605ac1d5424785f0b9122b7a49e99516",
+ "values": [
+  {
+   "field": "username",
+   "value": "invented-user",
+   "aad": "alterlab-glove-item-v1|00000000-0000-4000-8000-000000000001|00000000-0000-4000-8000-000000000002|username|https://shop.example|ae8d48bad824d6793f9de2da01e8c89ed791615f3a0337278ed0267d2b610ba1"
+  },
+  {
+   "field": "password",
+   "value": "invented Pass\"word/42&é",
+   "aad": "alterlab-glove-item-v1|00000000-0000-4000-8000-000000000001|00000000-0000-4000-8000-000000000002|password|https://shop.example|ae8d48bad824d6793f9de2da01e8c89ed791615f3a0337278ed0267d2b610ba1"
+  },
+  {
+   "field": "totp_seed",
+   "value": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+   "aad": "alterlab-glove-item-v1|00000000-0000-4000-8000-000000000001|00000000-0000-4000-8000-000000000002|totp_seed|https://shop.example|ae8d48bad824d6793f9de2da01e8c89ed791615f3a0337278ed0267d2b610ba1"
+  }
+ ],
+ "file": {
+  "format": "hands-logins-v1",
+  "store_id": "00000000-0000-4000-8000-000000000001",
+  "revision": 5,
+  "seals": 3,
+  "unlock": {
+   "mode": "keychain",
+   "wrapped_key": "yMnKy8zNzs_Q0dLTmMJ7oVQHGe0ptG4gfDr25d-tSyiqvt4z3BTkvyZv4dsmmLIczqen1oVNE12PyLN9"
+  },
+  "logins": [
+   {
+    "id": "00000000-0000-4000-8000-000000000002",
+    "name": "shop",
+    "origin": "https://shop.example",
+    "ask_each_time": true,
+    "use_limit": 20,
+    "valid_until": null,
+    "use_count": 3,
+    "paused": false,
+    "sealed": {
+     "username": "v1.cHFyc3R1dnd4eXp7h0m2Yatz_wEQZvPTR5vnpjiti76t8h3zsIrVSvE9eTDzDtrgrocxjZnjYVdOrCMlUenC7zC5PqLz53uMXtMyHFxBtbOyQDZ-AKflrjIQkaFVXk84BHzFg6H4JCX6KtQSk66tG6zx-6Shmv-vgGxtUh1MshBOWWs9xQNDjhqDECYFqIZLnkSfskc8LDflwvD_",
+     "password": "v1.fH1-f4CBgoOEhYaHFTry7ifYVxmQ29q9j5-ADK9OpfraKE3_qKp-zbkWYi4KVslmGBfeGxYeUiJKVG2tVewdCoh3PG3mrUkhGtsrOslNFPwlWKvsQtekT_WnrEPxzS9EfhyZbVYIm91Y0AMSixRzW0NtZq-rOK-FG3o9aL8vzHjoi2UWn2CHODVMqxC2KRAuCLkl4pZlHpeSNJUt",
+     "totp_seed": "v1.iImKi4yNjo-QkZKTHvm84ljtQrVWqV2nn_0v3JjPOuRncOrcI31vYbI5NIaKYNDFHGtTD8ejo-GCm3Jj7W8gx7iQEuWEgf5yZaA8lzsjVBT_FJd7jYH0D7bBPg8Ny_9mRozLvrrzzLsXYOZdfoo8BZ5sqvYvOxBX6_sQIj9l7-5SJtMuHHIXCMQx71Au03fW1ffu0wLZL2B9I2fX"
+    }
+   }
+  ],
+  "mac": "prErwPVz-Iu0qTj0zAnOy9v4NTO8aeSxJrNRtrVRlfo"
+ }
+}

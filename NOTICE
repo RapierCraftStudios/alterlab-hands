@@ -1,2 +1,5 @@
 alterlab-hands
 Copyright 2026 AlterLab
+
+The local login store (not released) uses @napi-rs/keyring, under the MIT License. Its Linux files contain libdbus,
+offered under AFL-2.1 or GPL-2.0-or-later, and used here under AFL-2.1.

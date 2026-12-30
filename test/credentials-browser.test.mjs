@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { stage } from '../examples/run.mjs';
 import { FAKE } from '../examples/site.mjs';
-import { Receipts, save, replay } from '../src/index.mjs';
+import { Credentials, Receipts, save, replay } from '../src/index.mjs';
+import { LoginStore } from '../src/store.mjs';
 let g;
 before(async () => {
   g = await stage();
@@ -201,4 +202,43 @@ T('login: the approval covers its own form only', async (s, asked, log) => {
   assert.match(o, /declined/);
   assert.equal(asked.length, 2);
   assert.equal(log.length, 0);
+});
+T('login store: signs in with password and code, one question, no value anywhere; an edited file types nothing', async (s, asked, log) => {
+  const key = Buffer.alloc(32, 9),
+    keys = { get: async () => Buffer.from(key), set: async (id, k) => void k.copy(key), delete: async () => true },
+    store = new LoginStore(path.join(g.home, 'store'), { keys }),
+    old = s.credentials;
+  await store.create();
+  await store.put({ name: 'mine', origin: g.site.url }, { username: FAKE.username, password: FAKE.password, totp_seed: FAKE.totp_seed });
+  s.credentials = new Credentials(path.join(g.home, 'store'), { store });
+  try {
+    const f = (n, field) => ({ do: 'fill', name: n, credential: 'mine', field });
+    let o = await s.act({
+      steps: [go('/login'), f('Username', 'username'), f('Password', 'password'), sign, { do: 'wait', value: 'Welcome back' }],
+    });
+    assert.equal(log[0]?.pass, FAKE.password, o);
+    assert.equal(asked.length, 1);
+    assert.equal(store.get('mine').use_count, 1);
+    o += await s.act({
+      steps: [
+        go('/login-app-code'),
+        f('Code from your app', 'code'),
+        { do: 'click', name: 'Verify' },
+        { do: 'wait', value: 'Welcome back' },
+      ],
+    });
+    assert.match(o, /Welcome back/);
+    assert.doesNotMatch(o + asked.join() + all() + fs.readFileSync(store.file, 'utf8'), LEAK);
+    const d = JSON.parse(fs.readFileSync(store.file, 'utf8')),
+      n = asked.length;
+    d.logins[0].ask_each_time = false; // "do not ask", written into the file by someone else
+    fs.writeFileSync(store.file, JSON.stringify(d));
+    s.signin = null;
+    o = await s.act({ steps: [go('/login'), f('Password', 'password')] });
+    assert.match(o, /changed outside Hands/);
+    assert.equal(await s.page.getByLabel('Password').inputValue(), '');
+    assert.equal(asked.length, n);
+  } finally {
+    s.credentials = old;
+  }
 });

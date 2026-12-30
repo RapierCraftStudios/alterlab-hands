@@ -93,7 +93,8 @@ export const tools = [
     },
   },
 ];
-/** ask: only for programs that embed Hands and put the question to a person themselves. */
+/** approver: only for programs that embed Hands and put the question to a person themselves. trustClient: the user has said that the AI tool
+ *  shows our questions to them and never answers by itself. Hands cannot see that from here, so logins of the login store wait for it. */
 export function serve({
   session,
   home,
@@ -103,12 +104,14 @@ export function serve({
   input = process.stdin,
   output = process.stdout,
   onClose = () => process.exit(0),
+  trustClient = false,
 }) {
+  const vouched = trustClient || !!approver.ask;
   const out = (o) => output.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n'),
     wait = new Map();
   let chain = Promise.resolve(),
     n = 0;
-  if (session) session.approver = approver;
+  if (session) Object.assign(session, { approver, vouched });
   const need = () => {
     if (!session) throw new Error('no browser connected: start with --cdp or --profile, or use run with a profile');
     return session;
@@ -128,7 +131,15 @@ export function serve({
     }
     if (inAccounts.length)
       r.push(
-        ...(await batch({ home, jobs: inAccounts, parallel: Math.min(Math.max(1, a.parallel || 3), 8), approver, receipts, manifests })),
+        ...(await batch({
+          home,
+          jobs: inAccounts,
+          parallel: Math.min(Math.max(1, a.parallel || 3), 8),
+          approver,
+          receipts,
+          manifests,
+          vouched,
+        })),
       );
     return r
       .map(

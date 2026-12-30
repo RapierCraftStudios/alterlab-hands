@@ -1,5 +1,9 @@
 # Changelog
 
+## Not released
+
+- A local login store for macOS and Linux, switched off until an outside review. See `docs/LOGIN-STORE.md`.
+
 ## 0.1.0
 
 First public release.

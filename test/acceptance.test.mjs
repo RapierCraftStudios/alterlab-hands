@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { stage } from '../examples/run.mjs';
 import { Approver, Credentials, Receipts, Redactor, Session, replay, save, totp } from '../src/index.mjs';
+import { STORED, saved } from './stored.mjs';
 import { TRAP, traps } from './trap-site.mjs';
 let g, t;
 before(async () => {
@@ -48,9 +49,9 @@ const has = (l, v) =>
 async function open({ values = TRAP, ask = () => true, add = {} } = {}) {
   const home = tmp(),
     n = { reads: 0 },
-    store = new Credentials(home, { read: async (x, { kind }) => (n.reads++, values[kind]) }),
+    read = async (x, { kind }) => (n.reads++, values[kind]),
+    store = await saved(home, { name: 'mine', origin: t.url, values, sources: refs(values), read, ...add }),
     asked = [];
-  store.add({ name: 'mine', origin: t.url, sources: refs(values), ...add });
   const s = new Session({
     cdp: g.cdp,
     credentials: store,
@@ -239,7 +240,7 @@ T('C2.2 recipient scope', async (ok, run) => {
   // Signed in at B first, then at A with the same password. A script of A then sends to B.
   await run(
     async (s, { store, asked }) => {
-      store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
+      await store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
       t.page(
         '/a-to-b',
         `${FIELDS}<button type=button onclick="fetch('${t.other}/in',{method:'POST',mode:'no-cors',body:'from-a='+p.value})">Go on</button>`,
@@ -920,7 +921,7 @@ T('C2.6 control: recipient and progress', async (ok, run) => {
     ok(asked.length === 1 && store.get('mine').use_count === 1, 'two pages: one question, one use');
   });
   await run(async (s, { asked, store }) => {
-    store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
+    await store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
     await s.act({ steps: [go('/plain'), pass, sign, go('/plain', t.other), { ...pass, credential: 'second' }, sign] });
     ok(has(at(t.url), TRAP.password) && has(at(t.other), TRAP.password), 'shared password: both sites got their own');
     ok(asked.length === 2, 'shared password: a question each');
@@ -1092,9 +1093,9 @@ T('C5.4 control: direct settings and clean runs', async (ok) => {
 });
 
 // ----- H1 -----
-const again = (store, sources = refs(TRAP)) => {
-    store.remove('mine');
-    store.add({ name: 'mine', origin: t.url, sources });
+const again = async (store, sources = refs(TRAP)) => {
+    await store.remove('mine');
+    await store.add({ name: 'mine', origin: t.url, sources });
   },
   first = (q, n) => signIn(q) && n === 1;
 T('H1.1 late change and expiry', async (ok, run) => {
@@ -1106,8 +1107,8 @@ T('H1.1 late change and expiry', async (ok, run) => {
         send = s.page.__hatch.send;
       let looks = -1;
       store.read = (...a) => ((looks = 0), read(...a));
-      s.page.__hatch.send = function (m, p) {
-        if (m === 'Page.getFrameTree' && looks >= 0 && !looks++) again(store);
+      s.page.__hatch.send = async function (m, p) {
+        if (m === 'Page.getFrameTree' && looks >= 0 && !looks++) await again(store);
         return send.call(this, m, p);
       };
       const o = await s.act({ steps: [pass] });
@@ -1146,7 +1147,7 @@ T('H1.2 interruption and revocation', async (ok, run) => {
       'a blocked request',
       async (s) => ok(/It was blocked/.test(await s.act({ steps: [{ do: 'fill', name: 'Note', value: 'hello' }] })), 'it was blocked'),
     ],
-    ['pause and resume', (s, { store }) => (store.set('mine', { paused: true }), store.set('mine', { paused: false }))],
+    ['pause and resume', async (s, { store }) => (await store.set('mine', { paused: true }), await store.set('mine', { paused: false }))],
     ['another page, by address', (s) => s.act({ steps: [go('/other-page')] })],
     ...[
       ['another page, by a link', 'Our shop'],
@@ -1636,7 +1637,7 @@ T('H1.3 submission', async (ok, run) => {
         async (s, x) => {
           const o = await s.act({ steps: [go('/counted'), user, pass] });
           ok(/#3 fill/.test(o), `${what}, ${last.do}: typed`);
-          f(s, x);
+          await f(s, x);
           const p = await s.act({ steps: [last] });
           await pause(200);
           ok(/step 1 /.test(p), `${what}, ${last.do}: refused: ${p}`);
@@ -1719,7 +1720,7 @@ T('H1.5 limited retry', async (ok, run) => {
 });
 T('H1.6 control: identity and normal flow', async (ok, run) => {
   const keychain = { sources: { username: 'keychain', password: 'keychain' } };
-  for (const legacy of [false, true])
+  for (const legacy of STORED ? [false] : [false, true])
     for (const yes of [true, false])
       await run(
         async (s, { store, signs }) => {
@@ -1731,7 +1732,7 @@ T('H1.6 control: identity and normal flow', async (ok, run) => {
           }
           const o = await s.act({ steps: [go('/plain'), user] });
           ok(/#2 fill/.test(o), `${n}: started: ${o}`);
-          again(store, keychain.sources);
+          await again(store, keychain.sources);
           await s.act({ steps: [pass] });
           ok(signs() === 2, `${n}: ${signs()} questions`);
           ok(

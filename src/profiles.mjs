@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { Stop, oneLine, originOf, sleep, sq } from './util.mjs';
 import { Hatch } from './cdp.mjs';
 import { Session } from './session.mjs';
-import { Credentials } from './credentials.mjs';
+import { savedLogins } from './store.mjs';
 import { Payments } from './payments.mjs';
 import { replay } from './tasks.mjs';
 const dir = (home, n) => {
@@ -195,7 +195,7 @@ export async function checkAccount(session, p) {
     );
 }
 /** One saved task in one account, start to finish. */
-export async function runInProfile({ home, profile, task, inputs, approver, receipts, manifests, place }) {
+export async function runInProfile({ home, profile, task, inputs, approver, receipts, manifests, place, vouched = true }) {
   const t0 = Date.now();
   let unlock, br, s;
   const out = (r) => ({ profile, task, ...r, ms: Date.now() - t0 });
@@ -211,7 +211,8 @@ export async function runInProfile({ home, profile, task, inputs, approver, rece
       account: p.name,
       sites: p.sites,
       links: p.links,
-      credentials: new Credentials(home),
+      credentials: savedLogins(home),
+      vouched,
       payments: new Payments(home),
       replaying: true,
     });

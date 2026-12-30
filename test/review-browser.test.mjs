@@ -11,7 +11,8 @@ import { once } from 'node:events';
 import { chromium } from 'playwright-core';
 import { stage } from '../examples/run.mjs';
 import { FAKE } from '../examples/site.mjs';
-import { Approver, Credentials, Receipts, Session, replay, save } from '../src/index.mjs';
+import { Approver, Receipts, Session, replay, save } from '../src/index.mjs';
+import { saved } from './stored.mjs';
 import { TRAP, traps } from './trap-site.mjs';
 let g, t;
 before(async () => {
@@ -27,9 +28,8 @@ const refs = (v) => Object.fromEntries(['username', 'password', 'totp_seed'].fil
 /** A session with a saved login. The password manager is a stand-in. */
 async function open({ origin = t.url, values = TRAP, ask = async () => true } = {}) {
   const home = tmp(),
-    store = new Credentials(home, { read: async (x, { kind }) => values[kind] }),
+    store = await saved(home, { name: 'mine', origin, values, sources: refs(values), read: async (x, { kind }) => values[kind] }),
     asked = [];
-  store.add({ name: 'mine', origin, sources: refs(values) });
   const s = new Session({
     cdp: g.cdp,
     credentials: store,
@@ -273,7 +273,7 @@ for (const yes of [true, false])
     { ask: async (q) => yes || !q.includes('send your saved') },
   );
 trap('C2: the same password saved for two sites works at both', async (s, { store, asked }) => {
-  store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
+  await store.add({ name: 'second', origin: t.other, sources: refs(TRAP) });
   const o = await s.act({ steps: [go('/plain'), pass, sign, go('/plain', t.other), { ...pass, credential: 'second' }, sign] });
   assert.match(o, /#6/, o);
   assert.equal(t.log.filter((x) => x.path === '/in' && has([x], TRAP.password)).length, 2, JSON.stringify(t.log));
@@ -459,21 +459,21 @@ for (const [how, source] of [
   trap(`H1: the approval does not pass to a login that was replaced under the same name, ${how}`, async (s, { asked, store }) => {
     await s.act({ steps: [go('/plain'), user] });
     assert.equal(asked.length, 1);
-    store.remove('mine');
-    store.add({ name: 'mine', origin: t.url, sources: { password: source } });
+    await store.remove('mine');
+    await store.add({ name: 'mine', origin: t.url, sources: { password: source } });
     await s.act({ steps: [pass] });
     assert.equal(asked.length, 2);
     assert.equal(store.get('mine').use_count, 1);
   });
 trap('H1: new rules need a new question, a pause ends the sign-in', async (s, { asked, store }) => {
   await s.act({ steps: [go('/plain'), user] });
-  store.set('mine', { use_limit: 9 });
+  await store.set('mine', { use_limit: 9 });
   await s.act({ steps: [pass] });
   assert.equal(asked.length, 2);
   await s.act({ steps: [user] });
-  store.set('mine', { paused: true });
+  await store.set('mine', { paused: true });
   assert.match(await s.act({ steps: [pass] }), /is paused/);
-  store.set('mine', { paused: false });
+  await store.set('mine', { paused: false });
   const n = asked.length;
   await s.act({ steps: [pass] });
   assert.equal(asked.length, n + 1);
@@ -489,8 +489,8 @@ trap(
   },
   {
     ask: async (q, s) => {
-      s.credentials.remove('mine');
-      s.credentials.add({ name: 'mine', origin: t.url, sources: { password: 'pass=web/password' } });
+      await s.credentials.remove('mine');
+      await s.credentials.add({ name: 'mine', origin: t.url, sources: { password: 'pass=web/password' } });
       return true;
     },
   },
@@ -498,8 +498,8 @@ trap(
 trap('H1: a login that changes while its value is read is not typed', async (s, { store }) => {
   const real = store.read;
   store.read = async (...a) => {
-    store.remove('mine');
-    store.add({ name: 'mine', origin: t.url, sources: { password: 'pass=web/password' } });
+    await store.remove('mine');
+    await store.add({ name: 'mine', origin: t.url, sources: { password: 'pass=web/password' } });
     return real(...a);
   };
   assert.match(await s.act({ steps: [go('/plain'), pass] }), /step 2 .*changed meanwhile/);
@@ -517,8 +517,8 @@ trap('H1: a failed read leaves no approval behind', async (s, { asked, store }) 
 });
 trap('H1: the same login, removed and added again just as it was, is a new question', async (s, { asked, store }) => {
   await s.act({ steps: [go('/plain'), user] });
-  store.remove('mine');
-  store.add({ name: 'mine', origin: t.url, sources: refs(TRAP) });
+  await store.remove('mine');
+  await store.add({ name: 'mine', origin: t.url, sources: refs(TRAP) });
   await s.act({ steps: [pass] });
   assert.equal(asked.length, 2);
   assert.equal(store.get('mine').use_count, 1);
@@ -529,10 +529,10 @@ trap('H1: a login that changes during the last look at the field is not typed', 
     send = s.page.__hatch.send;
   let looks = -1;
   store.read = (...a) => ((looks = 0), real(...a));
-  s.page.__hatch.send = function (m, p) {
+  s.page.__hatch.send = async function (m, p) {
     if (m === 'Page.getFrameTree' && looks >= 0 && !looks++) {
-      store.remove('mine');
-      store.add({ name: 'mine', origin: t.url, sources: refs(TRAP) });
+      await store.remove('mine');
+      await store.add({ name: 'mine', origin: t.url, sources: refs(TRAP) });
     }
     return send.call(this, m, p);
   };
@@ -550,19 +550,19 @@ trap('H1: a blocked request ends the approval', async (s, { asked }) => {
 });
 trap('H1: a pause ends the approval, also when it is lifted again', async (s, { asked, store }) => {
   await s.act({ steps: [go('/plain'), user] });
-  store.set('mine', { paused: true });
-  store.set('mine', { paused: false });
+  await store.set('mine', { paused: true });
+  await store.set('mine', { paused: false });
   await s.act({ steps: [pass] });
   assert.equal(asked.length, 2);
 });
 for (const [how, change, why] of [
   ['paused', (c) => c.set('mine', { paused: true }), /is paused/],
-  ['replaced', (c) => (c.remove('mine'), c.add({ name: 'mine', origin: t.url, sources: refs(TRAP) })), /changed meanwhile/],
+  ['replaced', async (c) => (await c.remove('mine'), await c.add({ name: 'mine', origin: t.url, sources: refs(TRAP) })), /changed meanwhile/],
 ])
   for (const last of [sign, { do: 'press', name: 'Password', value: 'Enter' }])
     trap(`H1: a login that is ${how} after it was typed is not sent (${last.do})`, async (s, { store }) => {
       assert.match(await s.act({ steps: [go('/plain'), user, pass] }), /#3 fill/);
-      change(store);
+      await change(store);
       assert.match(await s.act({ steps: [last] }), why);
       assert.ok(!t.seen.some((x) => x.path === '/in'));
     });

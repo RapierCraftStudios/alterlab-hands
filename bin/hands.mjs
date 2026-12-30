@@ -9,12 +9,14 @@ import { Receipts } from '../src/receipts.mjs';
 import { Session } from '../src/session.mjs';
 import { installManifest, loadManifests, validate, Manifest } from '../src/manifest.mjs';
 import { addProfile, batch, checkAccount, getProfile, launch, listProfiles, lockProfile, openForUser } from '../src/profiles.mjs';
-import { Credentials, HOURS, bitwardenFields, bitwardenItem, dropSession, keepSession, storeCommand } from '../src/credentials.mjs';
+import { HOURS, bitwardenFields, bitwardenItem, dropSession, keepSession, storeCommand } from '../src/credentials.mjs';
+import { LoginStore, newPassphrase, savedLogins, storeOn } from '../src/store.mjs';
 import { Payments } from '../src/payments.mjs';
+import { UNLOCK_HOURS } from '../src/device-key.mjs';
 import { spawnSync } from 'node:child_process';
 import { handover, replay } from '../src/tasks.mjs';
 import { serve } from '../src/server.mjs';
-import { oneLine, runId } from '../src/util.mjs';
+import { oneLine, plain, runId } from '../src/util.mjs';
 const argv = process.argv.slice(2),
   opts = {},
   pos = [];
@@ -33,6 +35,8 @@ function die(m, code = 2) {
   console.error(m);
   process.exit(code);
 }
+const store = storeOn() ? new LoginStore(home) : null, // the local login store: not released, so not in the help either
+  logins = () => savedLogins(home, store);
 const HELP = `hands mcp --profile NAME | --cdp URL        MCP server for your AI tool: observe, act, save, run
 hands run TASK --profile NAME | --cdp URL [--input k=v]   rerun a saved task, no model
 hands batch FILE.json [--parallel 3]        [{"profile","task","inputs"}, ...]
@@ -62,6 +66,65 @@ const ask =
         }
       }
     : null;
+/** A line that is not shown while it is typed. What was pasted beyond the line waits for the next question. */
+let ahead = '';
+const hidden = (q) =>
+  new Promise((ok, no) => {
+    const i = process.stdin;
+    let v = '';
+    process.stderr.write(q);
+    i.setRawMode(true);
+    i.setEncoding('utf8');
+    i.resume();
+    const done = (f, x) => {
+      i.off('data', on);
+      i.setRawMode(false);
+      i.pause();
+      process.stderr.write('\n');
+      f(x);
+    };
+    const on = (s) => {
+      const l = [...s];
+      for (const [n, c] of l.entries()) {
+        if (c === '\r' || c === '\n') {
+          ahead = l.slice(n + 1).join('');
+          return done(ok, v);
+        }
+        if (c === '\u0003' || c === '\u0004') return done(no, new Error('stopped'));
+        if (c === '\u007f' || c === '\b') v = [...v].slice(0, -1).join('');
+        else if (c >= ' ') v += c;
+      }
+    };
+    i.on('data', on);
+    if (ahead) {
+      const s = ahead;
+      ahead = '';
+      on(s);
+    }
+  });
+/** Something only the person may see: on the terminal itself, never on an output that may go to a file or a program. */
+function onTerminal(text) {
+  let fd;
+  try {
+    fd = fs.openSync('/dev/tty', 'w');
+  } catch {
+    die('A passphrase can be made only where it can be shown to you: in a terminal. Nothing was made.', 1);
+  }
+  try {
+    fs.writeSync(fd, text);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+const line = async (q) => {
+  const r = readline.createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return (await r.question(q)).trim();
+  } finally {
+    r.close();
+  }
+};
+const needStore = () => store || die('The local login store is not released yet. Logins stay in Bitwarden or your keychain.');
 const pairs = () =>
   Object.fromEntries(
     (opts.input || []).map((x) => {
@@ -75,7 +138,7 @@ async function target() {
     receipts = new Receipts(home, runId()),
     approver = new Approver(ask),
     base = { approver, receipts, manifests },
-    safe = { credentials: new Credentials(home), payments: new Payments(home) };
+    safe = { credentials: logins(), payments: new Payments(home) };
   if (!opt('profile'))
     return {
       base,
@@ -104,7 +167,14 @@ async function target() {
 try {
   if (cmd === 'mcp') {
     const t = await target();
-    serve({ session: t.session, home, ...t.base, onClose: () => t.stop().finally(() => process.exit(0)) });
+    if (!['yes', 'no'].includes(opt('trust-client', 'no'))) die('--trust-client: yes or no');
+    serve({
+      session: t.session,
+      home,
+      ...t.base,
+      trustClient: opt('trust-client') === 'yes',
+      onClose: () => t.stop().finally(() => process.exit(0)),
+    });
   } else if (cmd === 'run' && a1) {
     const t = await target();
     if (!t.session) die('needs --profile or --cdp');
@@ -150,9 +220,9 @@ try {
     if (a1 === 'add') console.log('Saved to ' + installManifest(home, m));
   } else if (cmd === 'site' && a1 === 'list') for (const m of loadManifests(home)) console.log(`${m.site}\t${m.summary()}`);
   else if (cmd === 'login' && a1 === 'list')
-    for (const c of new Credentials(home).list())
+    for (const c of logins().list())
       console.log(
-        `${c.name}\t${c.origin}\t${Object.keys(c.sources).join(', ')}\t${c.paused ? 'paused' : c.ask_each_time ? 'asks each time' : 'does not ask'}\tused ${c.use_count}${c.use_limit ? ` of ${c.use_limit}` : ''}`,
+        `${c.name}\t${c.origin}\t${Object.keys(c.sources).join(', ')}\t${c.confirmed === false ? `not confirmed: look at it with hands login confirm ${c.name}` : c.paused ? 'paused' : c.ask_each_time ? 'asks each time' : 'does not ask'}\tused ${c.use_count}${c.use_limit ? ` of ${c.use_limit}` : ''}`,
       );
   else if (cmd === 'card' && a1 === 'list')
     for (const c of new Payments(home).list())
@@ -160,12 +230,40 @@ try {
         `${c.name}\tending ${c.last4}\t${c.per_payment / 100} per payment, ${c.per_day / 100} per day ${c.currency}\t${c.merchants.join(' ')}`,
       );
   else if (cmd === 'login' && a1 === 'pause' && a2) {
-    new Credentials(home).set(a2, { paused: true });
+    const r = await logins().pause(a2);
+    if (!r.final)
+      die(`Paused for now, but this is not final: ${r.why}. Until then it stands only in a small file that a program could delete.`, 1);
     console.log('Paused.');
   } else if (cmd === 'login' && a1 === 'lock') {
+    // Each on its own: a damaged store must not leave Bitwarden open, and a bw that does not answer must not leave the store open.
+    const said = [];
+    let bad = 0;
+    try {
+      if (store) {
+        const clear = await store.lock();
+        if (store.exists()) said.push('the login store is locked');
+        if (!clear) said.push('a remainder of its key may stay in memory until you restart, but it opens nothing any more');
+      }
+    } catch (e) {
+      bad = 1;
+      said.push(`the login store is NOT locked: ${oneLine(e)}`);
+    }
     dropSession(home);
-    spawnSync('bw', ['lock'], { stdio: 'ignore' });
-    console.log('Bitwarden is locked.');
+    const r = spawnSync('bw', ['lock'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 15000 });
+    if (!r.error && (r.status === 0 || /not logged in/i.test(r.stderr))) said.unshift('Bitwarden is locked');
+    else if (r.error?.code === 'ENOENT') said.unshift('Hands has forgotten its Bitwarden session');
+    else {
+      bad = 1;
+      said.unshift('Hands has forgotten its Bitwarden session, but bw did not confirm that it is locked: run bw lock');
+    }
+    console.log(said.join('; ') + '.');
+    process.exitCode = bad;
+  } else if (cmd === 'login' && a1 === 'unlock' && a2 === 'local') {
+    if (!process.stdin.isTTY) die('Only a person can do this, in a terminal.');
+    if (!needStore().exists()) die('There is no login store yet. Make one with: hands login store keychain', 1);
+    if (!store.needsPassphrase()) die('Your system keychain opens this login store. There is nothing to unlock.', 0);
+    await store.unlock(await hidden('Passphrase of the login store: '));
+    console.log(`Unlocked for Hands for ${UNLOCK_HOURS} hours. To close it sooner: hands login lock`);
   } else if (cmd === 'login' && a1 === 'unlock') {
     if (!process.stdin.isTTY) die('Only a person can do this, in a terminal.');
     const r = spawnSync('bw', ['unlock', '--raw'], { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8' });
@@ -175,7 +273,7 @@ try {
     console.log(`Unlocked for Hands for ${HOURS} hours. To close it sooner: hands login lock`);
   } else if (['login', 'card'].includes(cmd) && a2) {
     if (!process.stdin.isTTY) die('Only a person can change this, in a terminal.');
-    const cr = new Credentials(home);
+    const cr = logins();
     if (cmd === 'card' && a1 === 'add') {
       new Payments(home).add({
         name: a2,
@@ -186,6 +284,66 @@ try {
         merchants: opts.shop,
       });
       console.log('Added. Payments inside these limits will not ask. Set a limit at your bank too.');
+    } else if (cmd === 'login' && a1 === 'store') {
+      let phrase;
+      if (needStore().exists()) die('There is a login store already.', 1);
+      if (['passphrase', 'both'].includes(a2)) {
+        phrase = await hidden('Choose a passphrase of 16 characters or more, or press Enter for a random one: ');
+        if (!phrase) {
+          phrase = newPassphrase();
+          onTerminal(`\nYour passphrase, shown only now: ${phrase}\nWrite it down before you go on.\n`);
+          if ((await hidden('Its last 5 characters, to be sure you have it (not shown): ')).trim() !== phrase.slice(-5))
+            die('Not the same. Nothing was made.', 1);
+        } else if ((await hidden('Once more: ')) !== phrase) die('Not the same. Nothing was made.', 1);
+      }
+      await store.create(a2, phrase);
+      console.log(
+        `Made. ${a2 === 'keychain' ? 'Your system keychain holds its key.' : 'Open it with: hands login unlock local'}\nIf ${a2 === 'passphrase' ? 'the passphrase' : a2 === 'both' ? 'the passphrase or the keychain entry' : 'the keychain entry'} is lost, the logins cannot be recovered: keep them in your password manager too.`,
+      );
+    } else if (cmd === 'login' && a1 === 'move' && ['local', 'previous'].includes(opt('to'))) {
+      needStore();
+      const e = cr.get(a2);
+      if (opt('to') === 'previous') {
+        await cr.moveBack(a2);
+        console.log('Moved back. Hands reads it from its first place again.');
+      } else {
+        if (e.confirmed === false) die(`First look at it with: hands login confirm ${a2}`, 1);
+        const holds = Object.keys(e.sources);
+        console.log(`${a2}, for ${e.origin} only. It holds: ${holds.map((k) => k.replace('totp_seed', 'one-time code seed')).join(', ')}`);
+        if (!(await ask('Copy it into the login store on this computer?'))) die('Nothing was moved.', 1);
+        const seed =
+          holds.includes('totp_seed') &&
+          (await ask(
+            'Copy the seed of the one-time codes too? Then one break of this file gives both. If not, you type the codes yourself.',
+          ));
+        const got = await cr.moveToStore(a2, { seed, key: e.key });
+        console.log(
+          `Moved: ${got.map((k) => k.replace('totp_seed', 'one-time code seed')).join(', ')}. The original was not changed.\nAfter a password change: hands login refresh ${a2}`,
+        );
+      }
+    } else if (cmd === 'login' && a1 === 'refresh') {
+      needStore();
+      await cr.refresh(a2);
+      console.log('Read again and saved.');
+    } else if (cmd === 'login' && a1 === 'add' && opt('to') === 'local') {
+      needStore();
+      if (cr.list().some((x) => x.name === a2)) die(`login ${a2} exists`, 1);
+      const v = {
+        username: await line('Username (Enter for none): '),
+        password: await hidden('Password (not shown): '),
+        totp_seed: await hidden('Seed of the one-time codes (not shown, Enter for none): '),
+      };
+      await store.put(
+        {
+          name: a2,
+          origin: opt('site', ''),
+          ask_each_time: opt('ask') !== 'never',
+          use_limit: opt('uses') ? Number(opt('uses')) : undefined,
+          valid_until: opt('until'),
+        },
+        Object.fromEntries(Object.entries(v).filter(([, x]) => x)),
+      );
+      console.log(`Added for ${opt('site')} only.`);
     } else if (cmd === 'login' && a1 === 'add') {
       const from = { username: opt('username'), password: opt('password'), totp_seed: opt('code') },
         sources = Object.fromEntries(Object.entries(from).filter(([, v]) => v));
@@ -198,7 +356,7 @@ try {
         }
         for (const k of Object.keys(bitwardenFields(it, opt('site', '')))) sources[k] = `bitwarden=${it.id}`;
       }
-      cr.add({
+      await cr.add({
         name: a2,
         origin: opt('site', ''),
         sources,
@@ -211,17 +369,31 @@ try {
           const c = storeCommand(a2, kind);
           console.log(`Enter the ${kind === 'totp_seed' ? 'one-time code seed' : kind}. Your system keychain asks for it, not Hands.`);
           if (!c || spawnSync(c[0], c[1], { stdio: 'inherit' }).status !== 0) {
-            cr.remove(a2);
+            await cr.remove(a2);
             die('It could not be saved in the system keychain. Nothing was added.', 1);
           }
         }
       console.log(`Added for ${opt('site')} only.`);
+    } else if (cmd === 'login' && a1 === 'confirm') {
+      needStore();
+      const e = cr.get(a2);
+      if (e.confirmed !== false) die('It is confirmed already.', 0);
+      console.log(
+        `${a2}, for ${plain(e.origin, 200)} only. ${e.ask_each_time === false ? 'Used WITHOUT asking you' : 'Asks you each time'}${e.use_limit ? `, ${Number(e.use_limit)} uses at most` : ''}${e.valid_until ? `, until ${plain(e.valid_until)}` : ''}. It is read from:`,
+      );
+      for (const [k, s] of Object.entries(e.sources)) console.log(`  ${plain(k)}: ${plain(s.via)} ${plain(s.ref, 300)}`);
+      if (!(await ask('Did you set it up like this, and is it right?'))) die('Not confirmed. It will not be used.', 1);
+      await cr.confirm(a2, e);
+      console.log('Confirmed.');
     } else if (cmd === 'login' && a1 === 'resume') {
-      cr.set(a2, { paused: false });
+      await cr.resume(a2);
       console.log('Resumed.');
     } else if (cmd === 'login' && a1 === 'remove') {
-      cr.remove(a2);
-      console.log('Removed from Hands. The secret itself is still in your keychain or password manager.');
+      const local = cr.get(a2).local;
+      await cr.remove(a2);
+      console.log(
+        local ? 'Deleted from the login store.' : 'Removed from Hands. The secret itself is still in your keychain or password manager.',
+      );
     } else die(HELP);
   } else if (cmd === 'receipt' && a1 === 'share' && a2) {
     fs.writeFileSync(a2, JSON.stringify(new Receipts(home, 'share').share(opt('run', 'last')), null, 1), { flag: 'wx', mode: 0o600 });

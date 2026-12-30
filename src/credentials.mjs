@@ -8,8 +8,8 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { Stop, hash, originOf } from './util.mjs';
 export const KINDS = ['username', 'password', 'totp_seed'];
-const NAME = /^[a-z0-9][a-z0-9-]{0,40}$/,
-  local = (o) => /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(o),
+export const NAME = /^[a-z0-9][a-z0-9-]{0,40}$/;
+const local = (o) => /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(o),
   fileOf = (home) => path.join(home, 'credentials.json');
 
 // ----- where a secret comes from. No shell, and nothing the program prints is ever repeated in an error. -----
@@ -188,16 +188,37 @@ export function checkOrigin(o) {
 }
 const keyOf = ({ use_count, paused, ...e }) => hash(JSON.stringify(e));
 export class Credentials {
-  constructor(home, { read = (s, o) => readSecret(s, { ...o, home }), now = Date.now } = {}) {
+  /** store: the local login store (see store.mjs), only when it is switched on. */
+  constructor(home, { read = (s, o) => readSecret(s, { ...o, home }), now = Date.now, store = null } = {}) {
     this.home = home;
     this.file = fileOf(home);
     this.read = read;
     this.now = now;
+    this.store = store;
+    this.storeProblem = '';
   }
+  /** Every login. Once there is a local store, its proven file is the only list that counts: an entry in the old list, which anyone who can
+   *  write to this folder can change, is shown to the user as not confirmed and is never used. */
   list() {
+    let mine = [];
+    this.storeProblem = '';
+    try {
+      mine = this.store?.list() || [];
+    } catch (e) {
+      this.storeProblem = e.message;
+    }
+    const strict = !!this.store || fs.existsSync(path.join(this.home, 'logins.json'));
+    return [
+      ...mine,
+      ...this.#others()
+        .filter((x) => !mine.some((y) => y.name === x.name))
+        .map((x) => (strict ? { ...x, confirmed: false } : x)),
+    ];
+  }
+  #others() {
     return fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : [];
   }
-  /** One change at a time, also between programs: read, change and write with nothing in between. */
+  /** One change of the old list at a time, also between programs: read, change and write with nothing in between. */
   #locked(fn) {
     fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
     const l = this.file + '.lock',
@@ -225,19 +246,24 @@ export class Credentials {
     fs.writeFileSync(t, JSON.stringify(l, null, 1), { mode: 0o600 });
     fs.renameSync(t, this.file);
   }
+  #forget(name) {
+    if (!this.#others().some((x) => x.name === name)) return;
+    this.#locked(() => this.#write(this.#others().filter((x) => x.name !== name)));
+  }
   get(name) {
     const e = this.list().find((x) => x.name === name);
+    if (!e && this.storeProblem) throw new Stop(`stopped: ${this.storeProblem}.`);
     if (!e) throw new Stop(`stopped: no saved login named "${String(name).slice(0, 40)}". The user can add one with: hands login add`);
     return e;
   }
+  /** With a local store this is asynchronous, as is everything that changes a login there. */
   add({ name, origin, sources, ask_each_time = true, use_limit, valid_until }) {
     if (!NAME.test(name || '')) throw new Error('login name: lowercase letters, digits, dashes');
     checkOrigin(origin);
-    const taken = (l) => {
-      if (l.some((x) => x.name === name)) throw new Error(`login ${name} exists`);
-      return l;
+    const taken = () => {
+      if (this.list().some((x) => x.name === name)) throw new Error(`login ${name} exists`);
     };
-    taken(this.list());
+    taken();
     if (!Object.keys(sources || {}).length || Object.keys(sources).some((k) => !KINDS.includes(k)))
       throw new Error(`a login holds: ${KINDS.join(', ')}`);
     const src = Object.fromEntries(
@@ -257,69 +283,139 @@ export class Credentials {
       use_count: 0,
       paused: false,
     };
-    this.#locked(() => this.#write([...taken(this.list()), e]));
+    if (this.store) return this.store.refer(e, src).then(() => e);
+    this.#locked(() => {
+      taken();
+      this.#write([...this.#others(), e]);
+    });
     return e;
   }
   set(name, change) {
+    if (this.get(name).store) throw new Error(`login ${name} is in the login store`);
     const more = change.paused ? { rev: crypto.randomUUID() } : {}; // a pause ends an approval for good, also when it is lifted again
     this.#locked(() => {
       this.get(name);
-      this.#write(this.list().map((x) => (x.name === name ? { ...x, ...change, ...more } : x)));
+      this.#write(this.#others().map((x) => (x.name === name ? { ...x, ...change, ...more } : x)));
     });
   }
+  /** Resolves to {final}: see store.mjs. */
+  async pause(name) {
+    if (this.get(name).store) return this.store.pause(name);
+    this.set(name, { paused: true });
+    return { final: true };
+  }
+  async resume(name) {
+    if (this.get(name).store) await this.store.resume(name);
+    else this.set(name, { paused: false });
+  }
   remove(name) {
-    this.#locked(() => {
-      this.get(name);
-      this.#write(this.list().filter((x) => x.name !== name));
-    });
+    if (this.get(name).store) return this.store.remove(name).then(() => this.#forget(name));
+    this.#forget(name);
+  }
+  /** An entry of the old list that the user has looked at (shown) goes into the proven file. */
+  async confirm(name, shown) {
+    if (!this.store) throw new Error('the local login store is switched off');
+    const e = this.get(name);
+    if (e.confirmed !== false) throw new Error(`login ${name} is confirmed already`);
+    if (JSON.stringify(e) !== JSON.stringify(shown)) throw new Error(`login ${name} was changed meanwhile. Look at it and try again`);
+    await this.store.refer(e, Object.fromEntries(Object.entries(e.sources).map(([k, s]) => [k, checkSource(`${s.via}=${s.ref}`)])));
+    this.#forget(name);
+  }
+
+  // ----- moving a login into the local store and back: one change of one file. Nothing is changed or deleted where the values came from. -----
+  async #values(sources, kinds, origin) {
+    const v = {};
+    for (const k of kinds) v[k] = await this.read(sources[k], { kind: k, origin });
+    return v;
+  }
+  /** seed: also move the seed of the one-time codes. Without it the user types the code. key: the login as the user was shown it. */
+  async moveToStore(name, { seed = false, key } = {}) {
+    if (!this.store) throw new Error('the local login store is switched off');
+    this.#confirmed(this.get(name));
+    const e = await this.store.proven(name);
+    if (key !== undefined && key !== e.key) throw new Error(`login ${name} was changed meanwhile. Look at it and try again`);
+    if (e.local) throw new Error(`login ${name} is in the login store already`);
+    const kinds = Object.keys(e.sources).filter((k) => k !== 'totp_seed' || seed);
+    if (!kinds.length) throw new Error(`login ${name} holds only a one-time code, and that was not chosen`);
+    await this.store.fill(e, await this.#values(e.sources, kinds, e.origin));
+    return kinds;
+  }
+  async moveBack(name) {
+    if (!this.get(name).local) throw new Error(`login ${name} is not in the login store`);
+    await this.store.empty(await this.store.proven(name));
+  }
+  /** Reads the values again from where they came from, after a password change there. */
+  async refresh(name) {
+    if (!this.get(name).local) throw new Error(`login ${name} is not in the login store: it is read fresh each time`);
+    const e = await this.store.proven(name);
+    if (!e.previous) throw new Error(`login ${name} was typed in here. Remove it and add it again`);
+    await this.store.fill(e, await this.#values(e.previous, Object.keys(e.sources), e.origin));
   }
   /** What a model may know: never a value, nor where the value is kept. */
   view() {
-    return this.list().map(({ name, origin, sources, paused }) => ({
-      name,
-      origin,
-      holds: Object.keys(sources).map((k) => (k === 'totp_seed' ? 'one-time code' : k)),
-      paused,
-    }));
+    return this.list()
+      .filter((x) => x.confirmed !== false)
+      .map(({ name, origin, sources, paused }) => ({
+        name,
+        origin,
+        holds: Object.keys(sources).map((k) => (k === 'totp_seed' ? 'one-time code' : k)),
+        paused,
+      }));
+  }
+  #confirmed(e) {
+    if (e.confirmed === false)
+      throw new Stop(
+        `stopped: the saved login "${e.name}" has not been confirmed. The user can look at it with: hands login confirm ${e.name}`,
+      );
+    return e;
   }
   /** May this login be used here, now? Throws a Stop with the reason. counted: this sign-in is already in the count. */
-  usable(name, origin, { counted = false } = {}) {
-    const e = this.get(name),
-      no = (why) => {
-        throw new Stop(`stopped: the saved login "${name}" ${why}.`);
-      };
+  usable(name, origin, o) {
+    return this.#fit(this.get(name), origin, o);
+  }
+  #fit(e, origin, { counted = false } = {}) {
+    const no = (why) => {
+      throw new Stop(`stopped: the saved login "${e.name}" ${why}.`);
+    };
+    this.#confirmed(e);
     if (e.origin !== origin) no(`is only for ${e.origin}, and this page is ${origin || 'not an ordinary page'}`);
     if (e.paused) no('is paused');
     if (e.valid_until && Date.parse(e.valid_until) < this.now()) no('has expired');
     if (!counted && e.use_limit && e.use_count >= e.use_limit) no('has reached its use limit');
     return e;
   }
-  /** The same, with a key that stays the same only as long as this is the same login with the same site, rules and sources. An approval is for
-   *  one key. A use does not change it, a pause does. */
+  /** The same, with a key that stays the same only as long as this is the same login with the same site, values, rules and sources. An
+   *  approval is for one key. A use does not change it, a pause does. A login of the store is proven first, which takes a moment: then this
+   *  resolves later. */
   prove(name, origin, o) {
     const e = this.usable(name, origin, o);
+    if (e.store) return this.store.proven(name).then((x) => this.#fit(x, origin, o));
     return { ...e, key: keyOf(e) };
   }
   /** Counts one use. key: only if it is still the login that was approved. */
   used(name, key) {
+    if (this.get(name).store) return this.store.used(name, key);
     this.#locked(() => this.#count(name, key));
   }
   #count(name, key) {
-    const l = this.list(),
-      e = l.find((x) => x.name === name);
-    if (!e || (key !== undefined && keyOf(e) !== key))
-      throw new Stop(`stopped: the saved login "${name}" was changed meanwhile. Ask the user.`);
+    const e = this.get(name);
+    if (key !== undefined && keyOf(e) !== key) throw new Stop(`stopped: the saved login "${name}" was changed meanwhile. Ask the user.`);
     if (e.use_limit && e.use_count >= e.use_limit) throw new Stop(`stopped: the saved login "${name}" has reached its use limit.`);
-    e.use_count = (e.use_count || 0) + 1;
-    this.#write(l);
+    this.#write(this.#others().map((x) => (x.name === name ? { ...x, use_count: (x.use_count || 0) + 1 } : x)));
   }
-  async value(e, field) {
+  /** Throws if the login has no such value. */
+  holds(e, field) {
     const kind = field === 'code' ? 'totp_seed' : field;
-    if (!e.sources[kind])
+    if (!Object.hasOwn(e.sources, kind))
       throw new Stop(
         `stopped: the saved login "${e.name}" holds no ${field === 'code' ? 'one-time code' : field}. Ask the user to enter it.`,
       );
-    const v = await this.read(e.sources[kind], { kind, origin: e.origin });
+    return kind;
+  }
+  async value(e, field) {
+    const kind = this.holds(this.#confirmed(e), field);
+    if (e.store && !e.local && (await this.store.proven(e.name)).key !== e.key) throw new Error('that login was changed meanwhile');
+    const v = e.local ? await this.store.open(e, kind) : await this.read(e.sources[kind], { kind, origin: e.origin });
     return { secret: v, typed: kind === 'totp_seed' ? totp(v, this.now()) : v };
   }
 }

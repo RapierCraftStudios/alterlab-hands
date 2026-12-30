@@ -124,6 +124,7 @@ export class Session {
     credentials = null,
     payments = null,
     replaying = false,
+    vouched = true,
   }) {
     Object.assign(this, {
       cdp,
@@ -137,6 +138,8 @@ export class Session {
       downloads: downloads || path.join(path.dirname(receipts?.file || '.'), 'downloads'),
     });
     this.credentials = credentials;
+    /** Does the person see the questions for sure? false: they go through an AI tool that nobody vouched for (server.mjs). */
+    this.vouched = vouched;
     this.payments = payments;
     this.redact = new Redactor();
     this.typed = new Set();
@@ -1165,7 +1168,7 @@ export class Session {
       no('stopped: the approval to sign in has ended, so the login was not sent. Ask the user again.');
     let e;
     try {
-      e = this.credentials.prove(sg.name, sg.origin, { counted: true });
+      e = await this.credentials.prove(sg.name, sg.origin, { counted: true });
     } catch (x) {
       no(x.message);
     }
@@ -1288,18 +1291,26 @@ export class Session {
         s.page === page &&
         (s.at === spot(page) || (s.docs === page.__docs && (s.sent || s.near))),
       h = await loc.elementHandle({ timeout: 5000 }),
-      login = () => {
+      reason = (x, did) =>
+        x instanceof Stop ? x.message : `stopped: the saved login "${name}" could not be ${did}: ${oneLine(x)}. Ask the user.`,
+      login = async () => {
         const r = recording();
         if (r) no(`stopped: ${r}, and that would hold the saved login. Switch it off, then try again.`);
+        let e;
         try {
-          return this.credentials.prove(name, here, { counted: g ? g.counted : goes(this.signin) && this.signin.counted });
+          e = await this.credentials.prove(name, here, { counted: g ? g.counted : goes(this.signin) && this.signin.counted });
         } catch (x) {
-          no(x.message);
+          no(reason(x, 'used'));
         }
+        if (e.local && !this.vouched)
+          no(
+            'stopped: a login from the login store is typed only when the user can be asked for certain. If this AI tool shows the questions of Hands to the user and never answers them itself, the user can say so by starting Hands with --trust-client yes.',
+          );
+        return e;
       },
       // The login is read again at the very end: checking the field takes time, and it may have been changed in between.
       check = async (pin) => {
-        const e = login();
+        const e = await login();
         let f = await h.ownerFrame();
         if (!f) no('stopped: this field cannot be checked, so nothing was typed. Ask the user to sign in.');
         for (; f; f = f.parentFrame()) {
@@ -1325,7 +1336,7 @@ export class Session {
     else {
       this.signin = null;
       g = { name, key: e.key, origin: e.origin, until: Infinity, fields: new Set(), counted: false };
-      login();
+      await login();
       by = 'allowed in advance by the user';
       if (e.ask_each_time) {
         const a = await this.approve(`sign in to ${e.origin} with your saved login "${name}"`);
@@ -1337,11 +1348,11 @@ export class Session {
       g.until = Date.now() + 300000;
     }
     let v;
-    login();
+    await login();
     try {
       v = await this.credentials.value(e, field);
     } catch (x) {
-      no(x instanceof Stop ? x.message : `stopped: the saved login "${name}" could not be read: ${oneLine(x)}. Ask the user.`);
+      no(reason(x, 'read'));
     }
     for (const x of [v.secret, v.typed]) this.secret(x, { known: true, word: field === 'username' });
     if (field !== 'username')
@@ -1384,8 +1395,8 @@ export class Session {
     let ok = false;
     try {
       if (Date.now() > g.until) no('stopped: the approval has run out. Ask the user again.');
-      same(login()); // nothing happens between this and the writing, which compares the form in the same breath
-      if (!g.counted) this.credentials.used(name, e.key); // a sign-in counts from its first field on, not before
+      same(await login()); // nothing happens between this and the writing, which compares the form in the same breath
+      if (!g.counted) await this.credentials.used(name, e.key); // a sign-in counts from its first field on, not before
       g.counted = true;
       ok = await el.write(v.typed);
     } catch (x) {
